@@ -182,10 +182,12 @@ fn semantic_word_diff_preserves_bounding_rects_for_latin_and_cjk() {
         all_ins.contains("45"),
         "expected '45' inserted, got: {all_ins}"
     );
-    assert!(
-        all_ins.contains('五'),
-        "expected CJK insertion, got: {all_ins}"
-    );
+    if shared_font_ref(FontRole::CjkRegular).is_some() {
+        assert!(
+            all_ins.contains('五'),
+            "expected CJK insertion, got: {all_ins}"
+        );
+    }
     assert!(
         p.text_hunks
             .iter()

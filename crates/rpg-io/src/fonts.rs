@@ -103,6 +103,9 @@ fn init_font_bank() -> SharedFontBank {
 
     let latin_regular = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
         "/usr/share/fonts/truetype/croscore/Arimo-Regular.ttf",
         "/usr/share/fonts/fonts-go/Go-Regular.ttf",
         "/System/Library/Fonts/Helvetica.ttc",
@@ -114,6 +117,9 @@ fn init_font_bank() -> SharedFontBank {
 
     let latin_bold = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
         "/usr/share/fonts/truetype/croscore/Arimo-Bold.ttf",
         "/usr/share/fonts/fonts-go/Go-Bold.ttf",
         "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
@@ -129,6 +135,8 @@ fn init_font_bank() -> SharedFontBank {
 
     let mono = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf",
         "/usr/share/fonts/truetype/croscore/Cousine-Regular.ttf",
         "/usr/share/fonts/fonts-go/Go-Mono.ttf",
         "/System/Library/Fonts/Menlo.ttc",

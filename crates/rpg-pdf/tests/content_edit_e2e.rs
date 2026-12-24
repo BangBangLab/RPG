@@ -5,7 +5,7 @@
 
 use image::{ImageFormat, Rgba, RgbaImage};
 use lopdf::{Document as LopdfDoc, Object, Stream, dictionary};
-use rpg_io::OpenPolicy;
+use rpg_io::{FontRole, OpenPolicy, shared_font_ref};
 use rpg_model::{
     AnnotColor, ContentEditId, EditableImage, EditableTextBlock, PageContentEdits, PageIndex,
     PageRect, ResourceLimits, TextAlign, TextBlockStyle, TextFontFamily,
@@ -174,9 +174,15 @@ fn direct_text_replacement_strips_ghost_text_and_embeds_compact_cjk_latin() {
     );
     let normalized = full.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        normalized.contains("Updated Heading") && normalized.contains("直接编辑标题"),
-        "edited Chinese+English heading must extract cleanly: {full}"
+        normalized.contains("Updated Heading"),
+        "edited English heading must extract cleanly: {full}"
     );
+    if shared_font_ref(FontRole::CjkRegular).is_some() {
+        assert!(
+            normalized.contains("直接编辑标题"),
+            "edited Chinese heading must extract cleanly: {full}"
+        );
+    }
     assert!(
         full.contains("纯Rust") || full.contains("multilingual paragraph"),
         "newly added text must extract cleanly: {full}"
@@ -385,13 +391,19 @@ fn two_pass_multi_save_edits_preserve_prior_subset_fonts_and_images() {
     let doc2 = PdfDocument::open(&save2_path, "", OpenPolicy::Auto, &limits).unwrap();
     let full = extract_page_text(&doc2, PageIndex(0)).unwrap().plain_text();
     assert!(
-        full.contains("FirstPass") && full.contains("第一轮保存"),
+        full.contains("FirstPass"),
         "Pass 1 subset font was clobbered by Pass 2! Extracted: {full}"
     );
     assert!(
-        full.contains("SecondPass") && full.contains("第二轮新增"),
+        full.contains("SecondPass"),
         "Pass 2 text missing! Extracted: {full}"
     );
+    if shared_font_ref(FontRole::CjkRegular).is_some() {
+        assert!(
+            full.contains("第一轮保存") && full.contains("第二轮新增"),
+            "Pass 1/2 CJK subset fonts missing! Extracted: {full}"
+        );
+    }
     let structured = extract_page_structured(&doc2, PageIndex(0), true, &limits).unwrap();
     assert_eq!(
         structured.images.len(),

@@ -120,12 +120,14 @@ fn assert_openssl_verifies_pdf_sig(pdf_path: &Path, ca_pem: Option<&Path>) {
     std::fs::write(&content_path, &signed_content).unwrap();
     std::fs::write(&cms_path, &der_raw[..der_len]).unwrap();
 
+    let verified_out = tmp.path().join("verified_out.bin");
     let mut cmd = Command::new(&openssl);
     cmd.args(["cms", "-verify", "-binary", "-inform", "DER", "-in"])
         .arg(&cms_path)
         .arg("-content")
         .arg(&content_path)
-        .args(["-out", "/dev/null"]);
+        .arg("-out")
+        .arg(&verified_out);
     if let Some(ca) = ca_pem {
         cmd.arg("-CAfile").arg(ca).arg("-purpose").arg("any");
     } else {

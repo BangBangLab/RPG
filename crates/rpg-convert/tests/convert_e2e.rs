@@ -12,7 +12,7 @@ use rpg_convert::{
     ConvertError, CreateOptions, ExportFormat, ExportOptions, PageSizePreset, create_pdf,
     export_pdf, ir_to_pdf,
 };
-use rpg_io::{OpenPolicy, ResourceLocator};
+use rpg_io::{FontRole, OpenPolicy, ResourceLocator, shared_font_ref};
 use rpg_model::{JobToken, OcrConfig, PageIndex, ResourceLimits};
 use rpg_ocr::OcrEngine;
 use rpg_pdf::PdfDocument;
@@ -131,10 +131,12 @@ fn hello_rpg() -> &'static str {
         full_text.contains("Architecture Report"),
         "missing English heading: {full_text}"
     );
-    assert!(
-        full_text.contains("架构报告"),
-        "missing Chinese heading: {full_text}"
-    );
+    if shared_font_ref(FontRole::CjkRegular).is_some() {
+        assert!(
+            full_text.contains("架构报告"),
+            "missing Chinese heading: {full_text}"
+        );
+    }
     assert!(
         full_text.contains("Open 2000p"),
         "missing table content: {full_text}"
