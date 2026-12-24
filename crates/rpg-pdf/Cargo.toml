@@ -1,0 +1,31 @@
+[package]
+name = "rpg-pdf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lazy zero-copy PDF document facade, annotations, AcroForms, page organizer, true redaction, and ISO 32000 O(1) incremental writer"
+
+[lints]
+workspace = true
+
+[dependencies]
+flate2.workspace = true
+getrandom.workspace = true
+hayro-syntax.workspace = true
+image.workspace = true
+lopdf.workspace = true
+md-5.workspace = true
+roxmltree.workspace = true
+rpg-io.workspace = true
+rpg-model.workspace = true
+subsetter.workspace = true
+thiserror.workspace = true
+ttf-parser.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+krilla.workspace = true
+rpg-render.workspace = true
+rpg-text.workspace = true
+tempfile.workspace = true

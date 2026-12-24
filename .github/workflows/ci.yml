@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: '1.100.1'
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  check:
+    name: Test / ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux
+            runner: ubuntu-24.04
+          - platform: Windows
+            runner: windows-latest
+          - platform: macOS
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install ${{ env.RUST_VERSION }} --profile minimal --component rustfmt,clippy
+          rustup default ${{ env.RUST_VERSION }}
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: Check clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test full workspace (all 13 crates + offscreen GUI harness)
+        run: cargo test --release --workspace --all-targets

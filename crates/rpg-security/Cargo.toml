@@ -1,0 +1,38 @@
+[package]
+name = "rpg-security"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+cms.workspace = true
+const-oid.workspace = true
+der.workspace = true
+getrandom.workspace = true
+p12-keystore.workspace = true
+p256.workspace = true
+p384.workspace = true
+pkcs1.workspace = true
+pkcs8.workspace = true
+rand_core.workspace = true
+rpg-io.workspace = true
+rpg-model.workspace = true
+rpg-pdf.workspace = true
+rsa.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+signature.workspace = true
+spki.workspace = true
+thiserror.workspace = true
+x509-cert.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+krilla.workspace = true
+lopdf.workspace = true
+rpg-render.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

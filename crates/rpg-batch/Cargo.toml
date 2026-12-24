@@ -1,0 +1,28 @@
+[package]
+name = "rpg-batch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Headless Layer-3 batch document workflow orchestration engine for RPG (multi-step pipelines, bounded parallel worker pool, cooperative cancellation, JSON/CSV audit reports)"
+
+[lints]
+workspace = true
+
+[dependencies]
+csv.workspace = true
+rpg-convert.workspace = true
+rpg-io.workspace = true
+rpg-model.workspace = true
+rpg-ocr.workspace = true
+rpg-pdf.workspace = true
+rpg-render.workspace = true
+rpg-security.workspace = true
+rpg-text.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+krilla.workspace = true

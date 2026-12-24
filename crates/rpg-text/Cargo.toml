@@ -1,0 +1,23 @@
+[package]
+name = "rpg-text"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Per-page lazy PDF text geometry extraction, reading order, spatial selection, and progressive full-text search"
+
+[lints]
+workspace = true
+
+[dependencies]
+hayro-cmap.workspace = true
+hayro-interpret.workspace = true
+hayro-syntax.workspace = true
+kurbo.workspace = true
+lru.workspace = true
+memchr.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+rpg-model.workspace = true
+rpg-pdf.workspace = true
+thiserror.workspace = true

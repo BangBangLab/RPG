@@ -1,0 +1,23 @@
+[package]
+name = "rpg-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Multi-LOD tiled PDF rasterizer, byte-budget LRU cache, and prioritized render scheduler"
+
+[lints]
+workspace = true
+
+[dependencies]
+hayro.workspace = true
+hayro-cmap.workspace = true
+hayro-interpret.workspace = true
+kurbo.workspace = true
+lru.workspace = true
+parking_lot.workspace = true
+rpg-io.workspace = true
+rpg-model.workspace = true
+rpg-pdf.workspace = true
+thiserror.workspace = true
+vello_cpu.workspace = true

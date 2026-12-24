@@ -1,0 +1,31 @@
+[package]
+name = "rpg-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Hybrid PDF storage backing (memory, audited read-only mmap, pure-safe paged disk), atomic writes, and resource location"
+
+# rpg-io is the sole workspace crate permitted to wrap read-only mmap in a
+# locally audited block; all other workspace crates inherit `unsafe_code = "forbid"`.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+todo = "warn"
+large_futures = "warn"
+
+[dependencies]
+lru.workspace = true
+memmap2.workspace = true
+rpg-model.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true

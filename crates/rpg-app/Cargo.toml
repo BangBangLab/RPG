@@ -1,0 +1,38 @@
+[package]
+name = "rpg-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native pure-Rust desktop PDF reader and offline OCR workspace for RPG (Rust PDF Glyph)"
+
+[[bin]]
+name = "rpg"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+arboard.workspace = true
+eframe.workspace = true
+egui-phosphor.workspace = true
+image.workspace = true
+rfd.workspace = true
+rpg-batch.workspace = true
+rpg-convert.workspace = true
+rpg-diff.workspace = true
+rpg-edit.workspace = true
+rpg-io.workspace = true
+rpg-model.workspace = true
+rpg-ocr.workspace = true
+rpg-pdf.workspace = true
+rpg-render.workspace = true
+rpg-security.workspace = true
+rpg-text.workspace = true
+sys-locale.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+lopdf.workspace = true
+tempfile.workspace = true

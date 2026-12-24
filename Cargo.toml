@@ -1,0 +1,125 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rpg-model",
+    "crates/rpg-io",
+    "crates/rpg-pdf",
+    "crates/rpg-render",
+    "crates/rpg-text",
+    "crates/rpg-ocr",
+    "crates/rpg-edit",
+    "crates/rpg-convert",
+    "crates/rpg-security",
+    "crates/rpg-diff",
+    "crates/rpg-batch",
+    "crates/rpg-cli",
+    "crates/rpg-app",
+]
+default-members = [
+    "crates/rpg-cli",
+    "crates/rpg-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+
+[workspace.dependencies]
+# Internal workspace crates
+rpg-model = { path = "crates/rpg-model" }
+rpg-io = { path = "crates/rpg-io" }
+rpg-pdf = { path = "crates/rpg-pdf" }
+rpg-render = { path = "crates/rpg-render" }
+rpg-text = { path = "crates/rpg-text" }
+rpg-ocr = { path = "crates/rpg-ocr" }
+rpg-edit = { path = "crates/rpg-edit" }
+rpg-convert = { path = "crates/rpg-convert" }
+rpg-security = { path = "crates/rpg-security" }
+rpg-diff = { path = "crates/rpg-diff" }
+rpg-batch = { path = "crates/rpg-batch" }
+
+# Shared third-party dependencies (single source of truth)
+anyhow = "1"
+arboard = { version = "3.7", default-features = false }
+base64 = "0.22"
+calamine = { version = "0.40", default-features = false }
+cms = { version = "0.2.3", features = ["builder"] }
+const-oid = { version = "0.9", features = ["db"] }
+csv = "1.4"
+der = { version = "0.7", features = ["alloc", "derive", "oid", "pem", "std"] }
+docxleaf = "0.2.4"
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "clipboard", "links", "x11", "wayland"] }
+egui-phosphor = "0.15"
+encoding_rs = "0.8"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+getrandom = "0.2"
+hayro = { version = "0.10", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
+hayro-cmap = { version = "0.1.2", default-features = false, features = ["embed-cmaps"] }
+hayro-interpret = { version = "0.10", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
+hayro-syntax = { version = "0.10", default-features = false, features = ["std", "images", "unsafe"] }
+htmd = "0.8"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff"] }
+krilla = "0.8.2"
+krilla-svg = "0.8.1"
+kurbo = "0.13"
+lopdf = { version = "0.42", default-features = false }
+lru = "0.16"
+md-5 = "0.10"
+memchr = "2"
+memmap2 = "0.9"
+p12-keystore = "0.2.1"
+p256 = { version = "0.13.2", features = ["ecdsa", "pem", "pkcs8"] }
+p384 = { version = "0.13.1", features = ["ecdsa", "pem", "pkcs8"] }
+parking_lot = "0.12"
+pkcs1 = { version = "0.7", features = ["pem", "std"] }
+pkcs8 = { version = "0.10", features = ["encryption", "pem", "std"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+qppocr = { version = "0.5.0", default-features = false, features = ["std", "parallel"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+regex = "1"
+resvg = { version = "0.47", default-features = false, features = ["text", "system-fonts"] }
+rfd = "0.17"
+roxmltree = "0.21"
+rsa = { version = "0.9.10", features = ["sha2", "sha1", "pem", "pkcs5"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = { version = "0.10", features = ["oid"] }
+sha2 = { version = "0.10", features = ["oid"] }
+signature = "2"
+spki = "0.7"
+subsetter = "0.2.6"
+sys-locale = "0.3.2"
+tempfile = "3"
+thiserror = "2"
+tiff = { version = "0.11.3", default-features = false, features = ["deflate", "lzw", "jpeg", "fax"] }
+ttf-parser = "0.25"
+vello_cpu = { version = "0.4", default-features = false, features = ["std", "u8_pipeline"] }
+x509-cert = { version = "0.2.5", features = ["builder", "pem"] }
+zeroize = { version = "1.9", features = ["derive"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+todo = "warn"
+large_futures = "warn"
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+strip = true
+codegen-units = 8

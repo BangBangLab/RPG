@@ -1,0 +1,148 @@
+name: Release Windows (AMD64)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: '1.100.1'
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-windows-amd64:
+    name: Build & Publish Windows AMD64
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ github.event.inputs.tag }}"
+          } else {
+            $tag = "${{ github.ref_name }}"
+          }
+          if (-not $tag) { throw "Could not determine release tag" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Building release for tag: $tag"
+
+      - name: Install Rust ${{ env.RUST_VERSION }} (x86_64-pc-windows-msvc)
+        shell: pwsh
+        run: |
+          rustup toolchain install ${{ env.RUST_VERSION }} --profile minimal --component rustfmt,clippy --target x86_64-pc-windows-msvc
+          rustup default ${{ env.RUST_VERSION }}
+          rustc --version
+          cargo --version
+
+      - name: Verify clippy & release tests on Windows AMD64
+        shell: pwsh
+        run: |
+          cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+          cargo test --release --workspace --all-targets --target x86_64-pc-windows-msvc
+
+      - name: Build Windows AMD64 release binaries
+        shell: pwsh
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc --bins
+          $binDir = "target\x86_64-pc-windows-msvc\release"
+          if (-not (Test-Path "$binDir\rpg.exe")) { throw "Missing rpg.exe" }
+          if (-not (Test-Path "$binDir\rpg-cli.exe")) { throw "Missing rpg-cli.exe" }
+          & "$binDir\rpg-cli.exe" --help
+          & "$binDir\rpg-cli.exe" bench --pages 20 --target-mib 1
+
+      - name: Package portable Windows AMD64 archive & SHA256SUMS
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $bundleName = "RPG-$tag-windows-amd64"
+          $stage = Join-Path $PWD "dist\$bundleName"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item "target\x86_64-pc-windows-msvc\release\rpg.exe" -Destination $stage
+          Copy-Item "target\x86_64-pc-windows-msvc\release\rpg-cli.exe" -Destination $stage
+          Copy-Item "README.md" -Destination $stage
+          Copy-Item "LICENSE" -Destination $stage
+
+          $zipPath = Join-Path $PWD "dist\$bundleName.zip"
+          Compress-Archive -Path $stage -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $bundleName.zip" | Out-File -FilePath (Join-Path $PWD "dist\SHA256SUMS.txt") -Encoding ascii
+
+          Get-ChildItem (Join-Path $PWD "dist") | Format-Table Name, Length
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $zipPath = "dist\RPG-$tag-windows-amd64.zip"
+          $shaPath = "dist\SHA256SUMS.txt"
+
+          $notesTemplate = @'
+          ## RPG (Rust PDF Glyph) __TAG__ — Windows AMD64
+
+          100% pure-Rust, zero-external-runtime, offline-first PDF suite competing with Adobe Acrobat.
+
+          ### Included Binaries (`x86_64-pc-windows-msvc`)
+          - **`rpg.exe`** — Native Windows desktop PDF workspace (GUI, no console window)
+          - **`rpg-cli.exe`** — Headless CLI for scripting, batch pipelines, conversion, signing, PDF/A, diff & benchmarking
+
+          ### Highlights
+          - **Huge-PDF Performance**: Zero-copy lazy loading & `mmap` I/O — opens 2,000-page / 256 MiB PDFs in ~6.5 ms at ~27 MiB peak RAM (`VmHWM`) with multi-LOD `512x512` tiled rendering
+          - **Direct In-Place PDF Content Editing**: Edit native text blocks (with compact Unicode/CJK glyph-subsetted Type0 font embedding and zero ghost text) & move/resize/rotate/replace/insert embedded RGB/RGBA images
+          - **Visual AcroForm Designer ("Prepare Form") & Interactive Fill**: Create, configure, fill, move, resize, and delete Text, Checkbox, Radio, Dropdown Choice, and Signature Placeholder fields via O(1) incremental save
+          - **Page Organizer**: Virtualized thumbnail grid with drag-and-drop reordering, external PDF range insertion/replacement, image-page insertion, blank pages, rotation, crop, merge & split
+          - **Annotations & True Irreversible Redaction**: 10 ISO 32000 annotation types + content-stream & embedded raster pixel scrubbing
+          - **Bidirectional Format Conversion & ISO 19005 PDF/A**: Export to Markdown / HTML5 / DOCX / XLSX / CSV / TXT / PNG / JPEG / WebP / Multi-page TIFF; Create PDF from MD / DOCX / HTML / XLSX / CSV / Images / SVG; PDF/A-1b/2b/2u/3b/3u/4/4f preflight audit & zero-transparency searchable archival export
+          - **Security & Offline Digital Signatures**: AES-256 / AES-128 encryption & permission enforcement, offline X.509 PKI, PKCS#7 / PAdES-B-B signing & streaming verification
+          - **Multi-Document Diff & Parallel Batch Workflows**: Smart LCS page alignment, Myers word/CJK & pixel-heatmap diff, and 13-step parallel batch pipelines
+          - **Offline Streaming OCR**: Viewport-prioritized pure-Rust PP-OCRv6 (`qppocr`) with lossless `3 Tr` searchable text layer baking (place PP-OCRv6 model weights in `models/small/` beside `rpg.exe` or set `RPG_MODEL_DIR`)
+
+          ### Verification
+          Verify download integrity with `SHA256SUMS.txt`:
+          ```powershell
+          Get-FileHash .\RPG-__TAG__-windows-amd64.zip -Algorithm SHA256
+          ```
+          '@
+
+          $notesFile = "dist\release_notes.md"
+          $notesTemplate.Replace('__TAG__', $tag) | Out-File -FilePath $notesFile -Encoding utf8
+
+          $prevPref = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag 2>$null | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevPref
+
+          if ($exists) {
+            gh release upload $tag $zipPath $shaPath --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+            gh release edit $tag --title "RPG $tag (Windows AMD64)" --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+          } else {
+            gh release create $tag $zipPath $shaPath `
+              --title "RPG $tag (Windows AMD64)" `
+              --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }

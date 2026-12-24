@@ -1,0 +1,26 @@
+[package]
+name = "rpg-diff"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust headless multi-document PDF comparison engine (smart page alignment, Myers word diff, pixel visual heatmaps, and HTML/JSON/Markdown/PDF reports)"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+image.workspace = true
+krilla.workspace = true
+rpg-io.workspace = true
+rpg-model.workspace = true
+rpg-ocr.workspace = true
+rpg-pdf.workspace = true
+rpg-render.workspace = true
+rpg-text.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

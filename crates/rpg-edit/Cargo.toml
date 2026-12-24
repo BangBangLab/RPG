@@ -1,0 +1,21 @@
+[package]
+name = "rpg-edit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Transaction-based document overlay, undo/redo command history, and incremental save orchestration"
+
+[lints]
+workspace = true
+
+[dependencies]
+rpg-io.workspace = true
+rpg-model.workspace = true
+rpg-pdf.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+lopdf.workspace = true
+rpg-text.workspace = true
+tempfile.workspace = true

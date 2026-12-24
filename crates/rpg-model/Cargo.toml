@@ -1,0 +1,15 @@
+[package]
+name = "rpg-model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Core domain types, strongly-typed coordinate systems, and budgets for RPG"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true

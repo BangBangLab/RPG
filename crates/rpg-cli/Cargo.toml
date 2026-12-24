@@ -1,0 +1,34 @@
+[package]
+name = "rpg-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Headless CLI and reproducible huge-PDF/OCR benchmark runner for RPG"
+
+[[bin]]
+name = "rpg-cli"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+image.workspace = true
+rpg-batch.workspace = true
+rpg-convert.workspace = true
+rpg-diff.workspace = true
+rpg-io.workspace = true
+rpg-model.workspace = true
+rpg-ocr.workspace = true
+rpg-pdf.workspace = true
+rpg-render.workspace = true
+rpg-security.workspace = true
+rpg-text.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+lopdf.workspace = true

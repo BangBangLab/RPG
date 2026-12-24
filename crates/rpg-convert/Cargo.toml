@@ -1,0 +1,39 @@
+[package]
+name = "rpg-convert"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust bidirectional PDF conversion engine (PDF <-> Markdown, HTML, DOCX, TXT, CSV, XLSX, Images, Multi-page TIFF, SVG)"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+calamine.workspace = true
+csv.workspace = true
+docxleaf.workspace = true
+encoding_rs.workspace = true
+htmd.workspace = true
+image.workspace = true
+krilla.workspace = true
+krilla-svg.workspace = true
+pulldown-cmark.workspace = true
+resvg.workspace = true
+roxmltree.workspace = true
+rpg-io.workspace = true
+rpg-model.workspace = true
+rpg-ocr.workspace = true
+rpg-pdf.workspace = true
+rpg-render.workspace = true
+rpg-text.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tiff.workspace = true
+ttf-parser.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+lopdf.workspace = true
+tempfile.workspace = true

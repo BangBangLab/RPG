@@ -1,0 +1,30 @@
+[package]
+name = "rpg-ocr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust offline PP-OCRv6 streaming OCR pipeline with viewport-first scheduling and per-character geometry"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+gpu = ["qppocr/gpu"]
+
+[dependencies]
+parking_lot.workspace = true
+qppocr.workspace = true
+rpg-io.workspace = true
+rpg-model.workspace = true
+rpg-pdf.workspace = true
+rpg-render.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+image.workspace = true
+krilla.workspace = true
+lopdf.workspace = true
+rpg-text.workspace = true
+tempfile.workspace = true
