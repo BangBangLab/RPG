@@ -4,6 +4,7 @@
 
 pub mod device;
 pub mod editable;
+mod editable_layout;
 pub mod error;
 pub mod index;
 pub mod layout;
@@ -17,7 +18,8 @@ pub use error::TextError;
 pub use index::{IndexProgress, SearchResults, TextIndex};
 pub use search::search_page;
 pub use selection::{
-    SelectionResult, TextAnchor, hit_test, select_line_at, select_range, select_word_at,
+    SelectionResult, TextAnchor, hit_test, page_bounds_anchors, select_line_at, select_multi_page,
+    select_paragraph_at, select_range, select_word_at,
 };
 pub use structured::{
     ExtractedImage, PageRule, SpanStyle, StructuredPage, StyledLine, StyledSpan,

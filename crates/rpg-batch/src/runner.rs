@@ -34,6 +34,7 @@ pub fn effective_concurrency(requested: usize) -> usize {
 
 /// Execute a batch workflow across all discovered inputs with bounded worker parallelism,
 /// cooperative cancellation, live progress streaming, and panic isolation.
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub fn run_batch<F>(
     raw_inputs: &[PathBuf],
     out_dir: &Path,
@@ -234,6 +235,7 @@ where
     Ok(summary)
 }
 
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 fn run_merge_all_batch<F>(
     discovered: &[DiscoveredInput],
     out_dir: &Path,

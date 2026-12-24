@@ -199,6 +199,7 @@ fn y_ranges_overlap(a: &[&StyledLine], b: &[&StyledLine]) -> bool {
     inter / span >= 0.45
 }
 
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 fn build_text_blocks(
     lines: &[&StyledLine],
     body_pt: f32,

@@ -11,6 +11,7 @@ use rpg_text::TextIndex;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub(crate) fn cmd_annotate(args: &[String]) -> Result<()> {
     let mut input: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;

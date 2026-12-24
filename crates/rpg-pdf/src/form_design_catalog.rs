@@ -126,6 +126,7 @@ pub(crate) fn patch_catalog_acroform(
     writer: &mut IncrementalWriter,
     add_fields: &[PdfObj],
     delete_fields: &BTreeSet<u32>,
+    updated_ap_objs: &BTreeSet<u32>,
     helv_font_id: u32,
 ) -> Result<(), PdfError> {
     let xref = doc.syntax().xref();
@@ -165,6 +166,13 @@ pub(crate) fn patch_catalog_acroform(
             PdfObj::String(b"/Helv 11 Tf 0 g".to_vec()),
         );
     }
+    if acro_entries
+        .iter()
+        .any(|(k, _)| k.as_slice() == b"NeedAppearances")
+        && all_remaining_widgets_have_ap(doc, delete_fields, updated_ap_objs)
+    {
+        acro_entries.retain(|(k, _)| k.as_slice() != b"NeedAppearances");
+    }
 
     // Ensure `/DR /Font /Helv` exists even when an existing `/DR` lacked `/Helv`.
     let mut dr_entries = existing_acro_dict
@@ -202,4 +210,85 @@ pub(crate) fn patch_catalog_acroform(
     }
 
     Ok(())
+}
+
+/// Remove `/AcroForm /NeedAppearances true` when all untouched widgets already carry `/AP`,
+/// so Adobe Acrobat renders our newly generated CJK Type0 `/AP /N` streams instead of
+/// discarding them and regenerating WinAnsi-only appearances.
+pub(crate) fn clear_need_appearances_if_all_have_ap(
+    doc: &PdfDocument,
+    writer: &mut IncrementalWriter,
+    updated_widget_objs: &BTreeSet<u32>,
+) {
+    let xref = doc.syntax().xref();
+    let root_id = xref.root_id();
+    let Some(catalog) = xref.get::<Dict<'_>>(root_id) else {
+        return;
+    };
+    let Some(acro_dict) = catalog.get::<Dict<'_>>(b"AcroForm") else {
+        return;
+    };
+    if acro_dict.get::<bool>(b"NeedAppearances") != Some(true) {
+        return;
+    }
+    if !all_remaining_widgets_have_ap(doc, &BTreeSet::new(), updated_widget_objs) {
+        return;
+    }
+    let mut acro_entries = clone_hayro_dict_entries(&acro_dict);
+    acro_entries.retain(|(k, _)| k.as_slice() != b"NeedAppearances");
+    if let Some(acro_ref) = catalog.get_ref(b"AcroForm") {
+        writer.update_object(
+            acro_ref.obj_number,
+            acro_ref.gen_number as u16,
+            PdfObj::Dict(acro_entries),
+        );
+    } else {
+        let acro_id = writer.add_object(PdfObj::Dict(acro_entries));
+        let mut cat_entries = clone_hayro_dict_entries(&catalog);
+        set_dict_key(&mut cat_entries, b"AcroForm", PdfObj::Ref(acro_id, 0));
+        writer.update_object(
+            root_id.obj_number,
+            root_id.gen_number as u16,
+            PdfObj::Dict(cat_entries),
+        );
+    }
+}
+
+fn all_remaining_widgets_have_ap(
+    doc: &PdfDocument,
+    deleted_objs: &BTreeSet<u32>,
+    updated_objs: &BTreeSet<u32>,
+) -> bool {
+    let xref = doc.syntax().xref();
+    for raw_page in doc.syntax().pages().iter() {
+        let Some(annots) = raw_page.raw().get::<Array<'_>>(b"Annots") else {
+            continue;
+        };
+        for item in annots.raw_iter() {
+            let dict = match item {
+                MaybeRef::Ref(r) => {
+                    if deleted_objs.contains(&r.obj_number) || updated_objs.contains(&r.obj_number)
+                    {
+                        continue;
+                    }
+                    let Some(d) = xref.get::<Dict<'_>>(r.into()) else {
+                        continue;
+                    };
+                    d
+                }
+                MaybeRef::NotRef(hayro_syntax::object::Object::Dict(d)) => d,
+                MaybeRef::NotRef(_) => continue,
+            };
+            let is_widget = dict
+                .get::<hayro_syntax::object::Name<'_>>(b"Subtype")
+                .is_some_and(|n| n.as_str() == "Widget");
+            let has_ap_n = dict
+                .get::<Dict<'_>>(b"AP")
+                .is_some_and(|ap| ap.contains_key(b"N"));
+            if is_widget && !has_ap_n {
+                return false;
+            }
+        }
+    }
+    true
 }

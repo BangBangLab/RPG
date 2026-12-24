@@ -23,6 +23,7 @@ struct ProhibitedCounts {
 
 /// Audit prohibited actions, embedded files, streams, images, transparency, and annotations
 /// recursively through Page resources and nested Form XObjects.
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub(crate) fn audit_prohibited_features(
     doc: &PdfDocument,
     target: PdfALevel,
@@ -316,6 +317,7 @@ fn uses_lzw_filter(dict: &Dict<'_>) -> bool {
     false
 }
 
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 fn emit_summary(checks: &mut Vec<PdfACheckItem>, target: PdfALevel, c: &ProhibitedCounts) {
     if c.bad_actions.is_empty() {
         push_check(

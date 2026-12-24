@@ -64,6 +64,7 @@ pub fn render_visual_diff_heatmap(
 }
 
 /// Compare two already-rasterized page bitmaps directly (zero redundant rasterization).
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub fn diff_raster_bitmaps(
     rast_a: &TileBitmap,
     rast_b: &TileBitmap,

@@ -57,6 +57,7 @@ struct SigningCertificateV1Parsed {
 }
 
 /// Cryptographically verify a single extracted PDF digital signature against `doc` and `store`.
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub(crate) fn verify_single_signature(
     doc: &PdfDocument,
     raw: &RawPdfSignature,
@@ -258,6 +259,7 @@ fn parse_detached_signed_data(der_slice: &[u8]) -> Result<SignedData, String> {
     Ok(sd)
 }
 
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 fn verify_signer_info(
     signer_info: &SignerInfo,
     signer_cert: &Certificate,

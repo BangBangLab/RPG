@@ -141,6 +141,7 @@ fn text_fallback_table(ir: &DocumentIr) -> IrTable {
     }
 }
 
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 fn build_xlsx_bytes(
     sheets: &[(&IrTable, bool)],
     token: &JobToken,

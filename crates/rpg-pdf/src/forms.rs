@@ -2,6 +2,7 @@
 //! geometry + appearance stream updater supporting Text, Checkbox, Radio,
 //! Choice, and Signature fields across all page rotations.
 
+use crate::ap_font::ApFontSet;
 use crate::document::PdfDocument;
 use crate::error::PdfError;
 use crate::form_ap::{
@@ -170,12 +171,14 @@ pub(crate) fn emit_form_updates_incremental(
     doc: &PdfDocument,
     writer: &mut IncrementalWriter,
     updates: &[FormWidget],
-    helv_font_id: u32,
+    fonts: &ApFontSet,
     parent_patches: &mut BTreeMap<u32, Vec<(Vec<u8>, PdfObj)>>,
 ) -> Result<(), PdfError> {
     if updates.is_empty() {
         return Ok(());
     }
+
+    let can_modify_schema = doc.security_info().can_annotate() && doc.security_info().can_modify();
 
     for widget in updates {
         if widget.is_new() {
@@ -185,64 +188,39 @@ pub(crate) fn emit_form_updates_incremental(
         let Some(orig_dict) = doc.syntax().xref().get::<Dict<'_>>(obj_id) else {
             continue;
         };
+        if !can_modify_schema {
+            let chain = collect_parent_chain(doc.syntax(), &orig_dict);
+            let orig_flags = inherited_u32(&chain, b"Ff").unwrap_or(0);
+            if (orig_flags & FLAG_READ_ONLY) != 0 {
+                return Err(PdfError::Unsupported(format!(
+                    "form field `{}` is read-only under current document permissions",
+                    widget.field_id.0
+                )));
+            }
+        }
         let metrics = doc.page_metrics(widget.page)?;
-        let pdf_rect = metrics.transform().page_rect_to_pdf(widget.rect);
-        let disp_w = widget.rect.width().max(8.0);
-        let disp_h = widget.rect.height().max(8.0);
+        let effective_rect = if can_modify_schema {
+            widget.rect
+        } else {
+            orig_dict
+                .get::<HayroRect>(b"Rect")
+                .map_or(widget.rect, |r| {
+                    metrics.transform().pdf_rect_to_page(hayro_rect_to_pdf(r))
+                })
+        };
+        let disp_w = effective_rect.width().max(8.0);
+        let disp_h = effective_rect.height().max(8.0);
         let rot = metrics.rotation;
 
         let mut entries = clone_hayro_dict_entries(&orig_dict);
-        set_dict_key(&mut entries, b"Rect", pdf_rect_obj(pdf_rect));
-        if rot != Rotation::Deg0 {
-            set_dict_key(
-                &mut entries,
-                b"MK",
-                PdfObj::dict(vec![("R", PdfObj::Int(i64::from(rot.degrees())))]),
-            );
+        if can_modify_schema {
+            let pdf_rect = metrics.transform().page_rect_to_pdf(widget.rect);
+            set_dict_key(&mut entries, b"Rect", pdf_rect_obj(pdf_rect));
         }
+        merge_widget_mk_rotation(&orig_dict, &mut entries, rot);
 
-        if let Some(parent_num) = widget.parent_obj_num {
-            let pid = ObjectIdentifier::new(parent_num, 0);
-            if let Some(pdict) = doc.syntax().xref().get::<Dict<'_>>(pid) {
-                let p_entries = parent_patches
-                    .entry(parent_num)
-                    .or_insert_with(|| clone_hayro_dict_entries(&pdict));
-                let leaf_name = widget
-                    .field_id
-                    .0
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or(&widget.field_id.0);
-                set_dict_key(p_entries, b"T", PdfObj::String(encode_utf16be(leaf_name)));
-                set_dict_key(
-                    p_entries,
-                    b"TU",
-                    PdfObj::String(encode_utf16be(&widget.label)),
-                );
-                let orig_ff = pdict.get::<u32>(b"Ff").unwrap_or(0);
-                let next_ff = compute_updated_flags(orig_ff, widget);
-                set_dict_key(p_entries, b"Ff", PdfObj::Int(i64::from(next_ff)));
-            }
-        } else {
-            set_dict_key(
-                &mut entries,
-                b"TU",
-                PdfObj::String(encode_utf16be(&widget.label)),
-            );
-            let leaf_name = widget
-                .field_id
-                .0
-                .rsplit('.')
-                .next()
-                .unwrap_or(&widget.field_id.0);
-            set_dict_key(
-                &mut entries,
-                b"T",
-                PdfObj::String(encode_utf16be(leaf_name)),
-            );
-            let orig_ff = orig_dict.get::<u32>(b"Ff").unwrap_or(0);
-            let next_ff = compute_updated_flags(orig_ff, widget);
-            set_dict_key(&mut entries, b"Ff", PdfObj::Int(i64::from(next_ff)));
+        if can_modify_schema {
+            update_widget_schema_metadata(doc, widget, &orig_dict, &mut entries, parent_patches);
         }
 
         apply_widget_value_and_ap(
@@ -255,7 +233,8 @@ pub(crate) fn emit_form_updates_incremental(
                 w: disp_w,
                 h: disp_h,
                 rot,
-                helv_font_id,
+                fonts,
+                can_modify_schema,
             },
         );
         writer.update_object(widget.widget_obj_num, 0, PdfObj::Dict(entries));
@@ -264,11 +243,110 @@ pub(crate) fn emit_form_updates_incremental(
     Ok(())
 }
 
-struct WidgetApGeom {
+fn merge_widget_mk_rotation(
+    orig_dict: &Dict<'_>,
+    entries: &mut Vec<(Vec<u8>, PdfObj)>,
+    rot: Rotation,
+) {
+    let orig_mk = orig_dict.get::<Dict<'_>>(b"MK");
+    let orig_has_nonzero_r = orig_mk
+        .as_ref()
+        .and_then(|mk| mk.get::<i32>(b"R"))
+        .is_some_and(|r| r.rem_euclid(360) != 0);
+    if rot == Rotation::Deg0 && !orig_has_nonzero_r {
+        return;
+    }
+    let mut mk_entries = orig_mk
+        .as_ref()
+        .map(clone_hayro_dict_entries)
+        .unwrap_or_default();
+    if rot == Rotation::Deg0 {
+        mk_entries.retain(|(k, _)| k.as_slice() != b"R");
+    } else {
+        set_dict_key(&mut mk_entries, b"R", PdfObj::Int(i64::from(rot.degrees())));
+    }
+    if mk_entries.is_empty() {
+        entries.retain(|(k, _)| k.as_slice() != b"MK");
+    } else {
+        set_dict_key(entries, b"MK", PdfObj::Dict(mk_entries));
+    }
+}
+
+fn update_widget_schema_metadata(
+    doc: &PdfDocument,
+    widget: &FormWidget,
+    orig_dict: &Dict<'_>,
+    entries: &mut Vec<(Vec<u8>, PdfObj)>,
+    parent_patches: &mut BTreeMap<u32, Vec<(Vec<u8>, PdfObj)>>,
+) {
+    let leaf_name = widget
+        .field_id
+        .0
+        .rsplit('.')
+        .next()
+        .unwrap_or(&widget.field_id.0);
+    if let Some(parent_num) = widget.parent_obj_num {
+        let pid = ObjectIdentifier::new(parent_num, 0);
+        if let Some(pdict) = doc.syntax().xref().get::<Dict<'_>>(pid) {
+            let p_entries = parent_patches
+                .entry(parent_num)
+                .or_insert_with(|| clone_hayro_dict_entries(&pdict));
+            set_dict_key(p_entries, b"T", PdfObj::String(encode_utf16be(leaf_name)));
+            set_dict_key(
+                p_entries,
+                b"TU",
+                PdfObj::String(encode_utf16be(&widget.label)),
+            );
+            let orig_ff = pdict.get::<u32>(b"Ff").unwrap_or(0);
+            let next_ff = compute_updated_flags(orig_ff, widget);
+            set_dict_key(p_entries, b"Ff", PdfObj::Int(i64::from(next_ff)));
+        }
+    } else {
+        set_dict_key(
+            entries,
+            b"TU",
+            PdfObj::String(encode_utf16be(&widget.label)),
+        );
+        set_dict_key(entries, b"T", PdfObj::String(encode_utf16be(leaf_name)));
+        let orig_ff = orig_dict.get::<u32>(b"Ff").unwrap_or(0);
+        let next_ff = compute_updated_flags(orig_ff, widget);
+        set_dict_key(entries, b"Ff", PdfObj::Int(i64::from(next_ff)));
+    }
+}
+
+struct WidgetApGeom<'a> {
     w: f32,
     h: f32,
     rot: Rotation,
-    helv_font_id: u32,
+    fonts: &'a ApFontSet,
+    can_modify_schema: bool,
+}
+
+fn set_form_field_key(
+    doc: &PdfDocument,
+    widget: &FormWidget,
+    entries: &mut Vec<(Vec<u8>, PdfObj)>,
+    parent_patches: &mut BTreeMap<u32, Vec<(Vec<u8>, PdfObj)>>,
+    key: &[u8],
+    val: Option<PdfObj>,
+) {
+    if let Some(parent_num) = widget.parent_obj_num {
+        let pid = ObjectIdentifier::new(parent_num, 0);
+        if let Some(pdict) = doc.syntax().xref().get::<Dict<'_>>(pid) {
+            let pe = parent_patches
+                .entry(parent_num)
+                .or_insert_with(|| clone_hayro_dict_entries(&pdict));
+            if let Some(v) = val {
+                set_dict_key(pe, key, v);
+            } else {
+                pe.retain(|(k, _)| k.as_slice() != key);
+            }
+        }
+    } else if let Some(v) = val {
+        set_dict_key(entries, key, v);
+    } else {
+        entries.retain(|(k, _)| k.as_slice() != key);
+    }
 }
 
 fn apply_widget_value_and_ap(
@@ -277,163 +355,105 @@ fn apply_widget_value_and_ap(
     widget: &FormWidget,
     entries: &mut Vec<(Vec<u8>, PdfObj)>,
     parent_patches: &mut BTreeMap<u32, Vec<(Vec<u8>, PdfObj)>>,
-    geom: WidgetApGeom,
+    geom: WidgetApGeom<'_>,
 ) {
-    let set_field_key = |entries: &mut Vec<(Vec<u8>, PdfObj)>,
-                         parent_patches: &mut BTreeMap<u32, Vec<(Vec<u8>, PdfObj)>>,
-                         key: &[u8],
-                         val: Option<PdfObj>| {
-        if let Some(parent_num) = widget.parent_obj_num {
-            let pid = ObjectIdentifier::new(parent_num, 0);
-            if let Some(pdict) = doc.syntax().xref().get::<Dict<'_>>(pid) {
-                let pe = parent_patches
-                    .entry(parent_num)
-                    .or_insert_with(|| clone_hayro_dict_entries(&pdict));
-                if let Some(v) = val {
-                    set_dict_key(pe, key, v);
-                } else {
-                    pe.retain(|(k, _)| k.as_slice() != key);
-                }
-            }
-        } else if let Some(v) = val {
-            set_dict_key(entries, key, v);
-        } else {
-            entries.retain(|(k, _)| k.as_slice() != key);
-        }
+    let mut set_key = |key: &[u8], val: Option<PdfObj>| {
+        set_form_field_key(doc, widget, entries, parent_patches, key, val);
     };
-
     match &widget.kind {
         FormFieldKind::Text {
             value,
             multiline,
             max_len,
         } => {
-            set_field_key(
-                entries,
-                parent_patches,
-                b"V",
-                Some(PdfObj::String(encode_utf16be(value))),
-            );
-            // Strip stale rich-text /RV so viewers display the updated plain /V value.
-            set_field_key(entries, parent_patches, b"RV", None);
-            if let Some(limit) = max_len {
-                set_field_key(
-                    entries,
-                    parent_patches,
-                    b"MaxLen",
-                    Some(PdfObj::Int(*limit as i64)),
-                );
+            set_key(b"V", Some(PdfObj::String(encode_utf16be(value))));
+            set_key(b"RV", None);
+            if geom.can_modify_schema
+                && let Some(limit) = max_len
+            {
+                set_key(b"MaxLen", Some(PdfObj::Int(*limit as i64)));
             }
-            let ap_id = emit_text_widget_ap(
-                writer,
-                value,
-                *multiline,
-                geom.w,
-                geom.h,
-                geom.rot,
-                geom.helv_font_id,
+            let ap = emit_text_widget_ap(
+                writer, value, *multiline, geom.w, geom.h, geom.rot, geom.fonts,
             );
-            set_dict_key(
-                entries,
-                b"AP",
-                PdfObj::dict(vec![("N", PdfObj::Ref(ap_id, 0))]),
-            );
+            set_single_ap(entries, ap);
         }
         FormFieldKind::Checkbox { checked, on_state } => {
             let state = if *checked { on_state.as_str() } else { "Off" };
-            set_field_key(entries, parent_patches, b"V", Some(PdfObj::name(state)));
+            set_key(b"V", Some(PdfObj::name(state)));
             set_dict_key(entries, b"AS", PdfObj::name(state));
             let off_ap = emit_checkbox_ap(writer, false, geom.w, geom.h, geom.rot);
             let on_ap = emit_checkbox_ap(writer, true, geom.w, geom.h, geom.rot);
-            set_dict_key(
-                entries,
-                b"AP",
-                PdfObj::dict(vec![(
-                    "N",
-                    PdfObj::dict(vec![
-                        ("Off", PdfObj::Ref(off_ap, 0)),
-                        (on_state.as_str(), PdfObj::Ref(on_ap, 0)),
-                    ]),
-                )]),
-            );
+            set_toggle_ap(entries, on_state, off_ap, on_ap);
         }
         FormFieldKind::Radio {
             option_value,
             selected,
             ..
         } => {
-            let is_on = selected.as_deref() == Some(option_value.as_str());
-            let as_name = if is_on { option_value.as_str() } else { "Off" };
-            let v_name = selected.as_deref().unwrap_or("Off");
-            set_field_key(entries, parent_patches, b"V", Some(PdfObj::name(v_name)));
+            let as_name = if selected.as_deref() == Some(option_value.as_str()) {
+                option_value.as_str()
+            } else {
+                "Off"
+            };
+            set_key(
+                b"V",
+                Some(PdfObj::name(selected.as_deref().unwrap_or("Off"))),
+            );
             set_dict_key(entries, b"AS", PdfObj::name(as_name));
             let off_ap = emit_radio_ap(writer, false, geom.w, geom.h, geom.rot);
             let on_ap = emit_radio_ap(writer, true, geom.w, geom.h, geom.rot);
-            set_dict_key(
-                entries,
-                b"AP",
-                PdfObj::dict(vec![(
-                    "N",
-                    PdfObj::dict(vec![
-                        ("Off", PdfObj::Ref(off_ap, 0)),
-                        (option_value.as_str(), PdfObj::Ref(on_ap, 0)),
-                    ]),
-                )]),
-            );
+            set_toggle_ap(entries, option_value, off_ap, on_ap);
         }
         FormFieldKind::Choice {
             selected, options, ..
         } => {
             let val = selected.as_deref().unwrap_or("");
-            set_field_key(
-                entries,
-                parent_patches,
-                b"V",
-                Some(PdfObj::String(encode_utf16be(val))),
-            );
-            // Strip stale /I selection index array so viewers respect updated /V.
-            set_field_key(entries, parent_patches, b"I", None);
-            let opt_objs: Vec<PdfObj> = options
-                .iter()
-                .map(|o| PdfObj::String(encode_utf16be(o)))
-                .collect();
-            set_field_key(
-                entries,
-                parent_patches,
-                b"Opt",
-                Some(PdfObj::Array(opt_objs)),
-            );
-            let ap_id = emit_text_widget_ap(
+            set_key(b"V", Some(PdfObj::String(encode_utf16be(val))));
+            set_key(b"I", None);
+            if geom.can_modify_schema {
+                let opt_objs = options
+                    .iter()
+                    .map(|o| PdfObj::String(encode_utf16be(o)))
+                    .collect();
+                set_key(b"Opt", Some(PdfObj::Array(opt_objs)));
+            }
+            let ap = emit_text_widget_ap(writer, val, false, geom.w, geom.h, geom.rot, geom.fonts);
+            set_single_ap(entries, ap);
+        }
+        FormFieldKind::SignaturePlaceholder { signed } if !*signed => {
+            let ap = emit_signature_placeholder_ap(
                 writer,
-                val,
-                false,
+                &widget.label,
                 geom.w,
                 geom.h,
                 geom.rot,
-                geom.helv_font_id,
+                geom.fonts,
             );
-            set_dict_key(
-                entries,
-                b"AP",
-                PdfObj::dict(vec![("N", PdfObj::Ref(ap_id, 0))]),
-            );
+            set_single_ap(entries, ap);
         }
-        FormFieldKind::SignaturePlaceholder { signed } => {
-            if !*signed {
-                let ap_id = emit_signature_placeholder_ap(
-                    writer,
-                    &widget.label,
-                    geom.w,
-                    geom.h,
-                    geom.rot,
-                    geom.helv_font_id,
-                );
-                set_dict_key(
-                    entries,
-                    b"AP",
-                    PdfObj::dict(vec![("N", PdfObj::Ref(ap_id, 0))]),
-                );
-            }
-        }
+        FormFieldKind::SignaturePlaceholder { .. } => {}
     }
+}
+
+fn set_single_ap(entries: &mut Vec<(Vec<u8>, PdfObj)>, ap_id: u32) {
+    set_dict_key(
+        entries,
+        b"AP",
+        PdfObj::dict(vec![("N", PdfObj::Ref(ap_id, 0))]),
+    );
+}
+
+fn set_toggle_ap(entries: &mut Vec<(Vec<u8>, PdfObj)>, on_state: &str, off_ap: u32, on_ap: u32) {
+    set_dict_key(
+        entries,
+        b"AP",
+        PdfObj::dict(vec![(
+            "N",
+            PdfObj::dict(vec![
+                ("Off", PdfObj::Ref(off_ap, 0)),
+                (on_state, PdfObj::Ref(on_ap, 0)),
+            ]),
+        )]),
+    );
 }

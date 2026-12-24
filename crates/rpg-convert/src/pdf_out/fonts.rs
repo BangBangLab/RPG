@@ -3,7 +3,7 @@
 
 use crate::error::ConvertError;
 use krilla::text::Font;
-use rpg_io::{FontRole, shared_font_ref};
+use rpg_io::{FontRole, shared_font_face};
 use std::cell::Cell;
 use std::sync::Arc;
 
@@ -15,17 +15,19 @@ type AdvanceSlot = Cell<(char, Option<f32>)>;
 
 struct LoadedFace {
     data_addr: usize,
+    face_index: u32,
     metrics: ttf_parser::Face<'static>,
     font: Font,
     cache: Box<[AdvanceSlot]>,
 }
 
 impl LoadedFace {
-    fn from_static(data: &'static Arc<Vec<u8>>) -> Option<Self> {
-        let metrics = ttf_parser::Face::parse(data.as_slice(), 0).ok()?;
-        let font = Font::new(Arc::clone(data).into(), 0)?;
+    fn from_static(data: &'static Arc<Vec<u8>>, face_index: u32) -> Option<Self> {
+        let metrics = ttf_parser::Face::parse(data.as_slice(), face_index).ok()?;
+        let font = Font::new(Arc::clone(data).into(), face_index)?;
         Some(Self {
             data_addr: Arc::as_ptr(data) as usize,
+            face_index,
             metrics,
             font,
             cache: vec![Cell::new(('\0', None)); 2048].into_boxed_slice(),
@@ -63,12 +65,15 @@ impl PdfFontBank {
     pub(crate) fn load() -> Result<Self, ConvertError> {
         let mut faces: Vec<LoadedFace> = Vec::new();
         let mut push_role = |role: FontRole| -> Option<usize> {
-            let data = shared_font_ref(role)?;
+            let (data, face_index) = shared_font_face(role)?;
             let addr = Arc::as_ptr(data) as usize;
-            if let Some(existing) = faces.iter().position(|f| f.data_addr == addr) {
+            if let Some(existing) = faces
+                .iter()
+                .position(|f| f.data_addr == addr && f.face_index == face_index)
+            {
                 return Some(existing);
             }
-            let loaded = LoadedFace::from_static(data)?;
+            let loaded = LoadedFace::from_static(data, face_index)?;
             let idx = faces.len();
             faces.push(loaded);
             Some(idx)

@@ -39,6 +39,12 @@ pub struct TileKey {
     pub tile_size: u16,
     /// Active visual reading theme.
     pub theme: RenderTheme,
+    /// Whether PDF native annotations and AcroForm widget appearances are baked into this tile.
+    ///
+    /// Clean pages use `true` (`RenderContent::all()`) for zero-overhead vendor `/AP` fidelity;
+    /// pages with modified/deleted native annotations or widgets switch once to `false`
+    /// (`RenderContent::PAGE`) while remaining keyed on `doc_revision` for zero-ghost rendering.
+    pub include_annotations: bool,
 }
 
 impl TileKey {
@@ -256,6 +262,7 @@ mod tests {
                 tile_y: 0,
                 tile_size: 0,
                 theme: RenderTheme::Normal,
+                include_annotations: true,
             },
             width: 2,
             height: 1,

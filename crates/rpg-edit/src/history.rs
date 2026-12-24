@@ -2,8 +2,10 @@
 
 use crate::overlay::DocumentOverlay;
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 const MAX_UNDO_DEPTH: usize = 256;
+const COALESCE_WINDOW: Duration = Duration::from_millis(700);
 
 /// Reversible logical edit operation on a [`DocumentOverlay`].
 pub trait EditCommand: Send + Sync {
@@ -24,11 +26,47 @@ pub trait EditCommand: Send + Sync {
     }
 }
 
-/// Bounded undo/redo history stack.
+/// Atomic composite command grouping multiple sub-commands into one Undo/Redo step.
+pub struct CompositeCmd {
+    label: String,
+    cmds: Vec<Box<dyn EditCommand>>,
+}
+
+impl CompositeCmd {
+    /// Create a composite command executed forward on `apply` and in reverse on `undo`.
+    #[must_use]
+    pub fn new(label: impl Into<String>, cmds: Vec<Box<dyn EditCommand>>) -> Self {
+        Self {
+            label: label.into(),
+            cmds,
+        }
+    }
+}
+
+impl EditCommand for CompositeCmd {
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn apply(&mut self, overlay: &mut DocumentOverlay) {
+        for cmd in &mut self.cmds {
+            cmd.apply(overlay);
+        }
+    }
+
+    fn undo(&mut self, overlay: &mut DocumentOverlay) {
+        for cmd in self.cmds.iter_mut().rev() {
+            cmd.undo(overlay);
+        }
+    }
+}
+
+/// Bounded undo/redo history stack with 700ms operation-aware coalescing.
 #[derive(Default)]
 pub struct UndoStack {
     done: VecDeque<Box<dyn EditCommand>>,
     undone: Vec<Box<dyn EditCommand>>,
+    last_edit_at: Option<Instant>,
 }
 
 impl UndoStack {
@@ -38,11 +76,23 @@ impl UndoStack {
         Self::default()
     }
 
-    /// Apply `cmd` to `overlay` and push it onto the undo stack (coalescing consecutive same-target edits).
+    /// Break the current coalescing burst so the next edit starts a fresh Undo step.
+    pub fn seal_coalescing(&mut self) {
+        self.last_edit_at = None;
+    }
+
+    /// Apply `cmd` to `overlay` and push it onto the undo stack, coalescing consecutive
+    /// same-target/same-category edits only within the 700ms interactive burst window.
     pub fn execute(&mut self, mut cmd: Box<dyn EditCommand>, overlay: &mut DocumentOverlay) {
         cmd.apply(overlay);
         self.undone.clear();
-        if let Some(top) = self.done.back_mut()
+        let now = Instant::now();
+        let within_window = self
+            .last_edit_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) <= COALESCE_WINDOW);
+        self.last_edit_at = Some(now);
+        if within_window
+            && let Some(top) = self.done.back_mut()
             && top.coalesce_with(cmd.as_ref())
         {
             return;
@@ -59,6 +109,7 @@ impl UndoStack {
         let label = cmd.label().to_owned();
         cmd.undo(overlay);
         self.undone.push(cmd);
+        self.last_edit_at = None;
         Some(label)
     }
 
@@ -68,6 +119,7 @@ impl UndoStack {
         let label = cmd.label().to_owned();
         cmd.apply(overlay);
         self.done.push_back(cmd);
+        self.last_edit_at = None;
         Some(label)
     }
 

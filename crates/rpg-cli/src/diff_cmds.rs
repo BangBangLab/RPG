@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use zeroize::Zeroizing;
 
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub(crate) fn cmd_diff(args: &[String]) -> Result<()> {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut opts = DiffOptions::default();

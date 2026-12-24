@@ -21,6 +21,7 @@ pub(crate) fn detect_page_tables(page: &StructuredPage) -> Vec<DetectedTable> {
 }
 
 /// Detect tables bounded by intersecting horizontal and vertical vector rules.
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 fn detect_ruled_tables(page: &StructuredPage) -> Vec<DetectedTable> {
     // Merge collinear touching/overlapping per-cell segments into full table rules BEFORE filtering.
     let raw_h: Vec<PageRect> = page

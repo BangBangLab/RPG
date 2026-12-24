@@ -78,67 +78,170 @@ fn assemble_horizontal(mut glyphs: Vec<RawGlyph>, reversed: bool) -> Vec<TextLin
         } else {
             row.sort_by(|a, b| a.rect.x0.total_cmp(&b.rect.x0));
         }
-
-        let mut text = String::with_capacity(row.len());
-        let mut chars: Vec<CharBox> = Vec::with_capacity(row.len());
-        let mut bounds: Option<PageRect> = None;
-
-        for g in row {
-            if let Some(prev) = chars.last().copied() {
-                let gap = if reversed {
-                    prev.rect.x0 - g.rect.x1
-                } else {
-                    g.rect.x0 - prev.rect.x1
-                };
-                let threshold = max_size
-                    * if is_cjk(prev.ch) && is_cjk(g.ch) {
-                        0.55
-                    } else {
-                        0.24
-                    };
-                if gap > threshold && !prev.ch.is_whitespace() && !g.ch.is_whitespace() {
-                    let space_rect = PageRect::new(
-                        prev.rect.x1.min(g.rect.x0),
-                        prev.rect.y0.min(g.rect.y0),
-                        prev.rect.x1.max(g.rect.x0),
-                        prev.rect.y1.max(g.rect.y1),
-                    );
-                    text.push(' ');
-                    chars.push(CharBox {
-                        ch: ' ',
-                        rect: space_rect,
-                        confidence: None,
-                    });
-                }
-            }
-            text.push(g.ch);
-            chars.push(CharBox {
-                ch: g.ch,
-                rect: g.rect,
-                confidence: None,
-            });
-            bounds = Some(match bounds {
-                Some(b) => b.union(g.rect),
-                None => g.rect,
-            });
-        }
-
-        if let Some(rect) = bounds
-            && !text.trim().is_empty()
-        {
-            lines.push(TextLine {
-                text,
-                rect,
-                chars,
-                font_size_pt: max_size,
-                direction: WritingDirection::Horizontal,
-                rotation_deg: if reversed { 180 } else { 0 },
-                confidence: None,
-            });
-        }
+        split_horizontal_row_segments(row, max_size, reversed, &mut lines);
     }
 
-    lines
+    if !reversed {
+        order_two_column_bands(lines)
+    } else {
+        lines
+    }
+}
+
+/// Split a horizontal baseline row at wide column gutters (`>= max(2.4 * fs, 22pt)`)
+/// so multi-column pages never merge Left and Right columns into a single line.
+fn split_horizontal_row_segments(
+    row: Vec<RawGlyph>,
+    max_size: f32,
+    reversed: bool,
+    out: &mut Vec<TextLine>,
+) {
+    let col_gutter = (max_size * 2.4).max(22.0);
+    let mut seg: Vec<RawGlyph> = Vec::with_capacity(row.len());
+    for g in row {
+        let should_split = seg.last().is_some_and(|prev| {
+            let gap = if reversed {
+                prev.rect.x0 - g.rect.x1
+            } else {
+                g.rect.x0 - prev.rect.x1
+            };
+            gap > col_gutter
+        });
+        if should_split
+            && let Some(line) = build_horizontal_line(std::mem::take(&mut seg), max_size, reversed)
+        {
+            out.push(line);
+        }
+        seg.push(g);
+    }
+    if let Some(line) = build_horizontal_line(seg, max_size, reversed) {
+        out.push(line);
+    }
+}
+
+fn build_horizontal_line(row: Vec<RawGlyph>, max_size: f32, reversed: bool) -> Option<TextLine> {
+    let mut text = String::with_capacity(row.len());
+    let mut chars: Vec<CharBox> = Vec::with_capacity(row.len());
+    let mut bounds: Option<PageRect> = None;
+
+    for g in row {
+        if let Some(prev) = chars.last().copied() {
+            let gap = if reversed {
+                prev.rect.x0 - g.rect.x1
+            } else {
+                g.rect.x0 - prev.rect.x1
+            };
+            let threshold = max_size
+                * if is_cjk(prev.ch) && is_cjk(g.ch) {
+                    0.55
+                } else {
+                    0.24
+                };
+            if gap > threshold && !prev.ch.is_whitespace() && !g.ch.is_whitespace() {
+                let space_rect = PageRect::new(
+                    prev.rect.x1.min(g.rect.x0),
+                    prev.rect.y0.min(g.rect.y0),
+                    prev.rect.x1.max(g.rect.x0),
+                    prev.rect.y1.max(g.rect.y1),
+                );
+                text.push(' ');
+                chars.push(CharBox {
+                    ch: ' ',
+                    rect: space_rect,
+                    confidence: None,
+                });
+            }
+        }
+        text.push(g.ch);
+        chars.push(CharBox {
+            ch: g.ch,
+            rect: g.rect,
+            confidence: None,
+        });
+        bounds = Some(match bounds {
+            Some(b) => b.union(g.rect),
+            None => g.rect,
+        });
+    }
+
+    let rect = bounds?;
+    (!text.trim().is_empty()).then_some(TextLine {
+        text,
+        rect,
+        chars,
+        font_size_pt: max_size,
+        direction: WritingDirection::Horizontal,
+        rotation_deg: if reversed { 180 } else { 0 },
+        confidence: None,
+    })
+}
+
+/// Detect clean two-column regions separated by full-width headings/footers and emit
+/// left-column lines top-to-bottom before right-column lines for natural text selection.
+fn order_two_column_bands(lines: Vec<TextLine>) -> Vec<TextLine> {
+    if lines.len() < 6 {
+        return lines;
+    }
+    let min_x = lines
+        .iter()
+        .map(|l| l.rect.x0)
+        .fold(f32::INFINITY, f32::min);
+    let max_x = lines
+        .iter()
+        .map(|l| l.rect.x1)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let span = max_x - min_x;
+    if span < 220.0 {
+        return lines;
+    }
+    let mid = min_x + span * 0.5;
+    let gutter_half = 4.0;
+    let left_cnt = lines
+        .iter()
+        .filter(|l| l.rect.x1 <= mid - gutter_half)
+        .count();
+    let right_cnt = lines
+        .iter()
+        .filter(|l| l.rect.x0 >= mid + gutter_half)
+        .count();
+    if left_cnt < 3 || right_cnt < 3 {
+        return lines;
+    }
+
+    let mut out = Vec::with_capacity(lines.len());
+    let mut left_band = Vec::new();
+    let mut right_band = Vec::new();
+    let flush_band =
+        |left: &mut Vec<TextLine>, right: &mut Vec<TextLine>, dst: &mut Vec<TextLine>| {
+            if left.len() >= 2 && right.len() >= 2 {
+                dst.append(left);
+                dst.append(right);
+            } else {
+                let mut merged = Vec::with_capacity(left.len() + right.len());
+                merged.append(left);
+                merged.append(right);
+                merged.sort_by(|a, b| {
+                    a.rect
+                        .y0
+                        .total_cmp(&b.rect.y0)
+                        .then_with(|| a.rect.x0.total_cmp(&b.rect.x0))
+                });
+                dst.extend(merged);
+            }
+        };
+
+    for line in lines {
+        if line.rect.x1 <= mid - gutter_half {
+            left_band.push(line);
+        } else if line.rect.x0 >= mid + gutter_half {
+            right_band.push(line);
+        } else {
+            flush_band(&mut left_band, &mut right_band, &mut out);
+            out.push(line);
+        }
+    }
+    flush_band(&mut left_band, &mut right_band, &mut out);
+    out
 }
 
 fn assemble_vertical(mut glyphs: Vec<RawGlyph>, upward: bool) -> Vec<TextLine> {
@@ -173,70 +276,69 @@ fn assemble_vertical(mut glyphs: Vec<RawGlyph>, upward: bool) -> Vec<TextLine> {
         }
     }
 
-    let mut lines = Vec::with_capacity(cols.len());
-    for (_, max_size, mut col) in cols {
-        if upward {
-            col.sort_by(|a, b| b.rect.y1.total_cmp(&a.rect.y1));
-        } else {
-            col.sort_by(|a, b| a.rect.y0.total_cmp(&b.rect.y0));
-        }
-        let mut text = String::with_capacity(col.len());
-        let mut chars: Vec<CharBox> = Vec::with_capacity(col.len());
-        let mut bounds: Option<PageRect> = None;
-        for g in col {
-            if let Some(prev) = chars.last().copied() {
-                let gap = if upward {
-                    prev.rect.y0 - g.rect.y1
-                } else {
-                    g.rect.y0 - prev.rect.y1
-                };
-                let threshold = max_size
-                    * if is_cjk(prev.ch) && is_cjk(g.ch) {
-                        0.55
-                    } else {
-                        0.24
-                    };
-                if gap > threshold && !prev.ch.is_whitespace() && !g.ch.is_whitespace() {
-                    let space_rect = PageRect::new(
-                        prev.rect.x0.min(g.rect.x0),
-                        prev.rect.y1.min(g.rect.y0),
-                        prev.rect.x1.max(g.rect.x1),
-                        prev.rect.y1.max(g.rect.y0),
-                    );
-                    text.push(' ');
-                    chars.push(CharBox {
-                        ch: ' ',
-                        rect: space_rect,
-                        confidence: None,
-                    });
-                }
-            }
-            text.push(g.ch);
-            chars.push(CharBox {
-                ch: g.ch,
-                rect: g.rect,
-                confidence: None,
-            });
-            bounds = Some(match bounds {
-                Some(b) => b.union(g.rect),
-                None => g.rect,
-            });
-        }
-        if let Some(rect) = bounds
-            && !text.trim().is_empty()
-        {
-            lines.push(TextLine {
-                text,
-                rect,
-                chars,
-                font_size_pt: max_size,
-                direction: WritingDirection::Vertical,
-                rotation_deg: if upward { 270 } else { 90 },
-                confidence: None,
-            });
-        }
+    cols.into_iter()
+        .filter_map(|(_, max_size, col)| build_vertical_line(col, max_size, upward))
+        .collect()
+}
+
+fn build_vertical_line(mut col: Vec<RawGlyph>, max_size: f32, upward: bool) -> Option<TextLine> {
+    if upward {
+        col.sort_by(|a, b| b.rect.y1.total_cmp(&a.rect.y1));
+    } else {
+        col.sort_by(|a, b| a.rect.y0.total_cmp(&b.rect.y0));
     }
-    lines
+    let mut text = String::with_capacity(col.len());
+    let mut chars: Vec<CharBox> = Vec::with_capacity(col.len());
+    let mut bounds: Option<PageRect> = None;
+    for g in col {
+        if let Some(prev) = chars.last().copied() {
+            let gap = if upward {
+                prev.rect.y0 - g.rect.y1
+            } else {
+                g.rect.y0 - prev.rect.y1
+            };
+            let threshold = max_size
+                * if is_cjk(prev.ch) && is_cjk(g.ch) {
+                    0.55
+                } else {
+                    0.24
+                };
+            if gap > threshold && !prev.ch.is_whitespace() && !g.ch.is_whitespace() {
+                let space_rect = PageRect::new(
+                    prev.rect.x0.min(g.rect.x0),
+                    prev.rect.y1.min(g.rect.y0),
+                    prev.rect.x1.max(g.rect.x1),
+                    prev.rect.y1.max(g.rect.y0),
+                );
+                text.push(' ');
+                chars.push(CharBox {
+                    ch: ' ',
+                    rect: space_rect,
+                    confidence: None,
+                });
+            }
+        }
+        text.push(g.ch);
+        chars.push(CharBox {
+            ch: g.ch,
+            rect: g.rect,
+            confidence: None,
+        });
+        bounds = Some(match bounds {
+            Some(b) => b.union(g.rect),
+            None => g.rect,
+        });
+    }
+    let rect = bounds?;
+    (!text.trim().is_empty()).then_some(TextLine {
+        text,
+        rect,
+        chars,
+        font_size_pt: max_size,
+        direction: WritingDirection::Vertical,
+        rotation_deg: if upward { 270 } else { 90 },
+        confidence: None,
+    })
 }
 
 fn is_cjk(c: char) -> bool {
@@ -250,4 +352,46 @@ fn is_cjk(c: char) -> bool {
             | 0xF900..=0xFAFF
             | 0xFF00..=0xFFEF
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_glyphs(s: &str, x0: f32, y: f32) -> Vec<RawGlyph> {
+        s.chars()
+            .enumerate()
+            .map(|(i, ch)| RawGlyph {
+                ch,
+                rect: PageRect::new(x0 + i as f32 * 6.0, y, x0 + (i + 1) as f32 * 6.0, y + 10.0),
+                baseline_x: x0 + i as f32 * 6.0,
+                baseline_y: y + 9.0,
+                font_size_pt: 10.0,
+                direction: WritingDirection::Horizontal,
+                rotation_deg: 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_column_layout_keeps_left_column_before_right_column() {
+        let mut glyphs = Vec::new();
+        glyphs.extend(mk_glyphs(
+            "Full Width Paper Title Spanning Across Both Columns Here",
+            40.0,
+            20.0,
+        ));
+        for row in 0..4 {
+            let y = 50.0 + row as f32 * 16.0;
+            glyphs.extend(mk_glyphs(&format!("LeftColLine{row}"), 40.0, y));
+            glyphs.extend(mk_glyphs(&format!("RightColLine{row}"), 320.0, y));
+        }
+        let lines = assemble_lines(glyphs);
+        assert_eq!(lines.len(), 9);
+        assert!(lines[0].text.starts_with("Full Width"));
+        assert_eq!(lines[1].text, "LeftColLine0");
+        assert_eq!(lines[4].text, "LeftColLine3");
+        assert_eq!(lines[5].text, "RightColLine0");
+        assert_eq!(lines[8].text, "RightColLine3");
+    }
 }

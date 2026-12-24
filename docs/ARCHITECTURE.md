@@ -1,6 +1,11 @@
 # RPG (Rust PDF Glyph) 宏观架构
 
-本文档定义 RPG 的 Workspace 分层、数据流、坐标系契约以及"从需求定位代码"的模块映射表。所有新增代码必须遵守此架构与 [CODE_HEALTH.md](CODE_HEALTH.md)。
+本文档定义 RPG 的 Workspace 分层、数据流、坐标系契约以及"从需求定位代码"的模块映射表。所有新增代码必须遵守此架构与全套工程治理文档：
+- [设计系统与人机交互（HCI）约束](DESIGN_SYSTEM.md) — 极简 Acrobat 绯红视觉规范、左侧文档栏架构、全域 HCI 红线与 Acrobat 级所见即所得编辑标准
+- [全面重构实施方案与阶段路线图](REFACTOR_PLAN.md) — Phase 1–4 实施计划、缺陷映射与验收门禁
+- [代码健康与长期维护宪法](CODE_HEALTH.md) — 分层/安全/复杂度/性能/测试/审查红线
+- [多路 Subagent 多视角代码审查规程](REVIEW_PROTOCOL.md) — 每次改动后必须执行的 5 路正交审查 SOP 与阻断门禁
+- 架构决策记录：[ADR 0001](adr/0001-hybrid-io-and-unsafe-boundary.md) · [ADR 0002](adr/0002-dual-pdf-engine-and-incremental-save.md) · [ADR 0003](adr/0003-minimalist-ui-wysiwyg-and-gui-stack.md)
 
 ## 1. Workspace 分层（5 层严格无环 DAG）
 
@@ -16,8 +21,8 @@ Layer 1 (Core Engines):   rpg-render   rpg-text     rpg-ocr     rpg-pdf
 Layer 0 (Foundation):               rpg-io (mmap quarantine)   rpg-model
 ```
 
-- **硬约束**：Layer 0 / 1 / 2 / 3（全部 12 个无头 crate）禁止依赖 `egui`、`eframe`、`rfd` 或任何 GUI/网络 crate；同层（L2↔L2、L3↔L3、L4↔L4）严禁相互依赖（由 `crates/rpg-cli/tests/arch_guard.rs` 动态验证）。
-- **`unsafe` 边界**：全仓除 `crates/rpg-io/src/mmap.rs` 局部审计块外，全部 12 个 crate 强制 `#![forbid(unsafe_code)]`。
+- **硬约束**：Layer 0–3（11 个核心 crate）与 Layer 4 `rpg-cli` 共 **12 个无头 crate** 禁止依赖 GUI crate（`eframe`、`egui`、`egui-phosphor`、`rfd`、`arboard`）；**全仓 13 个 crate（含 `rpg-app`）** 禁止依赖未授权网络 crate；同层（L2↔L2、L3↔L3、L4↔L4）严禁相互依赖、`rpg-model` 保持零内部依赖（全部由 `crates/rpg-cli/tests/arch_guard.rs` 动态验证）。
+- **`unsafe` 边界**：`rpg-io` 声明 `#![deny(unsafe_code)]` 且仅 `crates/rpg-io/src/mmap.rs` 局部审计块放行，其余 **12 个 crate 全部强制 `#![forbid(unsafe_code)]`**。
 
 ## 2. 坐标系契约（编译期强类型）
 
@@ -35,19 +40,19 @@ Layer 0 (Foundation):               rpg-io (mmap quarantine)   rpg-model
 
 | 需求 / 问题 | 先读哪里 | 职责范围 |
 | --- | --- | --- |
-| 坐标变换、页码、批注/表单/内容编辑/组织/安全/PDF-A/Diff/批处理纯领域模型与安全预算 | `crates/rpg-model/src/` | 零重依赖领域模型（`coords`, `annot`, `form`, `content_edit`, `organize`, `text`, `security`, `pdfa`, `diff`, `batch`, `batch_report`, `limits`） |
-| 大文件零拷贝打开、纯安全分页读盘、原子写盘、模型/字体定位 | `crates/rpg-io/src/` | `PdfBacking`、`MappedFile`、`PagedFile`、`atomic_write`、`ResourceLocator`、`fonts` 共享字体发现 |
-| 打开 PDF、元数据、大纲、批注、表单与表单设计、直编内容流、页面组织与外源页导入、真脱敏、加密/签名 I/O、PDF/A 预检、增量水印 | `crates/rpg-pdf/src/` | `PdfDocument`、`trailer`、`security_pdf`、`sig_io`/`sig_stamp`、`IncrementalWriter`、`IncrementalBundle`、`content_edit/`（`font_embed`/`cmap`/`text_layout`/`image_ops`）、`stream_geom`/`stream_ops`/`stream_fonts`、`form_design`/`form_design_catalog`/`form_parse`/`forms`/`form_ap`、`organize`/`pdf_import`/`merge`、`pdfa_audit`/`pdfa_xmp`/`pdfa_prohibited`、`watermark`、`annot_*`、`redact`、`ocr_layer` |
+| 坐标变换、页码、批注/表单/富文本直编/组织/安全/PDF-A/Diff/批处理纯领域模型与安全预算 | `crates/rpg-model/src/` | 零重依赖领域模型（`coords`, `annot`, `form`, `content_edit`, `rich_text`, `organize`, `text`, `security`, `pdfa`, `diff`, `batch`, `batch_report`, `limits`） |
+| 大文件零拷贝打开、纯安全分页读盘、原子写盘、模型/14 角色字体发现与 SC 子面解析 | `crates/rpg-io/src/` | `PdfBacking`、`MappedFile`、`PagedFile`、`atomic_write`、`ResourceLocator`、`fonts`/`font_paths` 共享字体发现 |
+| 打开 PDF、元数据、字体/文本状态元提取、大纲、批注、表单与表单设计、两级直编内容流、页面组织与外源页导入、真脱敏、加密/签名 I/O、PDF/A 预检、增量水印 | `crates/rpg-pdf/src/` | `PdfDocument`、`trailer`、`ap_font`/`ap_font_emit`、`font_meta`/`text_meta`、`security_pdf`/`security_crypto`、`sig_io`/`sig_write`/`sig_stamp`、`IncrementalWriter`、`IncrementalBundle`、`content_edit/`（`font_subset`/`orig_font`/`font_embed`/`cmap`/`text_wrap`/`text_layout`/`image_ops`）、`stream_geom`/`stream_ops`/`stream_form`/`stream_fonts`、`form_design`/`form_design_catalog`/`form_parse`/`forms`/`form_ap`、`organize`/`pdf_import`/`merge`、`pdfa_audit`/`pdfa_xmp`/`pdfa_prohibited`、`watermark`、`annot_*`、`redact`、`ocr_layer` |
 | 分块光栅化、多级 LOD、字体回退、字节预算 LRU 缓存（按 `doc_id` 隔离）、渲染调度 | `crates/rpg-render/src/` | `fonts`、`TileBitmap`、`TileKey`、`rasterize_tile`/`rasterize_page`、`ByteBudgetCache`、`RenderScheduler` |
-| 按页零全量提字（含 0/90/180/270° 旋转）、直编段落聚类、结构化样式/表格线提取、选区、全文搜索 | `crates/rpg-text/src/` | `TextCollectorDevice`、`editable`、`structured`、`layout`、`selection`、`search` |
+| 按页零全量提字（含 0/90/180/270° 旋转）、富文本智能段落聚类（多栏/表格/目录点线/OCR 过滤/软换行重排）、结构化样式/表格线提取、选区、全文搜索 | `crates/rpg-text/src/` | `TextCollectorDevice`、`editable`/`editable_layout`、`structured/`（`mod`/`collector`/`collector_util`/`lines`）、`layout`、`selection`、`search` |
 | 离线 PP-OCRv6 引擎池、原图直通/光栅取图、视口优先流式 OCR | `crates/rpg-ocr/src/` | `OcrEngine`、`StreamingOcrScheduler`、`geometry` |
-| 编辑事务、撤销重做与连续编辑合并、组合保存（内容直编 + 页面重写 + 增量叠加）路由 | `crates/rpg-edit/src/` | `DocumentOverlay`、`commit`、`commands`、`content_cmds`、`content_state`、`form_cmds`、`page_cmds`、`UndoStack`、`SaveOutcome` |
+| 编辑事务、撤销重做与 700ms 分类型连续编辑合并、按页索引与洁净页 LRU、组合保存路由 | `crates/rpg-edit/src/` | `DocumentOverlay`、`annot_form_state`、`commit`、`commands`、`content_cmds`、`content_state`、`form_cmds`、`page_cmds`/`page_batch_cmds`、`history`/`UndoStack`、`SaveOutcome` |
 | 纯 Rust 双向格式转换与 ISO 19005 PDF/A 归档导出（1b/2b/2u/3b/3u/4/4f） | `crates/rpg-convert/src/` | `DocumentIr`、`pdf_in/`、`writers/`、`readers/`、`pdf_out/`（`krilla 0.8.2` + `krilla-svg` + `pdfa.rs`/`pdfa_doc.rs`） |
 | 纯 Rust 离线数字签名、X.509 证书生成、CMS/PKCS#7/PAdES 签章与流式验签 | `crates/rpg-security/src/` | `identity`、`cert_gen`、`trust`、`cms_sign`、`cms_verify`、`byte_range`、`sign_pdf`、`verify_pdf` |
 | 纯 Rust 多文档智能对比（LCS 页对齐、Myers 词/CJK Diff、像素热力图、HTML/JSON/MD/PDF 报告） | `crates/rpg-diff/src/` | `myers`、`align`、`text_diff`、`visual_diff`、`meta_diff`、`report`、`report_pdf` |
 | 无头 Layer-3 批处理编排引擎（多步骤串联配方、有界并行线程池、权限与路径防穿越、CSV/JSON 报告） | `crates/rpg-batch/src/` | `discover`（防符号链接越界与冲突消歧）、`resources`（共享 `Arc` 资源与配方校验）、`steps`、`runner` |
 | 无头命令与合成大 PDF 性能基准 | `crates/rpg-cli/src/` | `info`..`fill-form`、`inspect-blocks`/`edit-content`/`design-form`、`organize`（`--insert-pdf`/`--replace-with-pdf`/`--insert-image`）、`export`、`create`、`pdfa-audit`、`pdfa-export`、`diff`、`batch`、`permissions`..`verify`、`bench` |
-| 桌面端窗口、9 模式单行顶栏（含独立“编辑”模式与“设计表单”工作室）、虚拟化页面组织器与离屏截图测试 | `crates/rpg-app/src/` | `app/`（`workspace.rs`, `edit_ops.rs`, `org_ops.rs`, `convert_ops.rs`, `security_ops.rs`, `diff_ops.rs`, `batch_ops.rs`）、`canvas/`（`box_handles.rs`, `edit_overlay.rs`, `edit_paint.rs`, `form_design_ui.rs`）、`chrome/`（`edit_ui.rs`, `form_designer.rs`, `organizer.rs`/`organizer_insert.rs`/`organizer_thumb.rs`, `pdfa.rs`, `diff.rs`, `batch.rs`, `security.rs`）、`tests/` |
+| 桌面端窗口与界面（Phase 1.2 极简绯红自绘壳体、Phase 2 核心阅读体验、Phase 3 所见即所得直编、Phase 4.1 批注表单零重影与 Phase 4.2 页面组织及 4 大工作台全量落地，见 [DESIGN_SYSTEM.md](DESIGN_SYSTEM.md) 与 [REFACTOR_PLAN.md](REFACTOR_PLAN.md)） | `crates/rpg-app/src/` | `theme/`（`palette.rs`, `canvas_palette.rs`, `wcag_tests.rs`, `fonts.rs`, `widgets.rs`）、`prefs.rs`、`tab.rs`/`tab_nav.rs`、`commands.rs`、`app/`（`mod.rs`, `frame.rs`, `actions.rs`, `nav_ops.rs`, `studio_actions.rs`, `poll.rs`, `jobs.rs`, `modals.rs`, `confirm_modals.rs`, `properties_modal.rs`, `file_ops.rs`, `save_ops.rs`, `print_watch_ops.rs`, `search_ops.rs`, `workspace.rs`, `annot_ops.rs`, `edit_ops.rs`, `edit_worker.rs`, `org_ops.rs`, `org_batch_ops.rs`, `convert_ops.rs`, `security_ops.rs`, `diff_ops.rs`, `diff_worker.rs`, `batch_ops.rs`）、`canvas/`（`mod.rs`, `input.rs`, `coords.rs`, `layout.rs`, `render.rs`, `render_util.rs`, `scrollbar.rs`, `selection_ops.rs`, `tiles.rs`, `box_handles.rs`, `edit_overlay.rs`, `edit_paint.rs`, `edit_pointer.rs`, `wysiwyg/`（`mod.rs`, `mapped.rs`, `input.rs`, `text_nav.rs`, `floating_bar.rs`, `props_popover.rs`, `backdrop.rs`）, `form_atomic.rs`, `form_design_helpers.rs`, `form_design_ui.rs`, `forms_ui.rs`, `forms_widgets.rs`, `forms_choice.rs`, `annot_bar.rs`, `annot_create.rs`, `annot_interact.rs`, `annot_paint.rs`）、`chrome/`（`shell.rs`, `header.rs`, `header_actions.rs`, `context_bar.rs`, `sidebar/`, `status.rs`, `status_nav.rs`, `menu/`（`mod.rs`, `popup.rs`, `context_menu.rs`）, `welcome.rs`, `find_bar.rs`, `settings.rs`, `palette.rs`/`palette_entries.rs`, `edit_guard.rs`, `form_designer.rs`/`form_designer_fields.rs`, `organizer.rs`/`organizer_bar.rs`/`organizer_insert.rs`/`organizer_modals.rs`/`organizer_thumb.rs`, `studio_ui.rs`, `convert.rs`/`convert_create.rs`/`pdfa.rs`, `diff.rs`/`diff_inspector.rs`/`diff_viewport.rs`, `batch.rs`/`batch_steps.rs`/`batch_step_edit.rs`/`batch_progress.rs`, `security.rs`/`security_perms.rs`/`security_sig.rs`/`security_certs.rs`/`security_state.rs`）、`tests/` |
 
 ## 4. 关键数据流
 

@@ -48,27 +48,11 @@ pub(crate) fn unicode_to_winansi(ch: char) -> Option<u8> {
 /// Encode sorted `(gid -> width_1000)` pairs into a compact PDF CIDFont `/W` array.
 pub(crate) fn build_cid_widths_array(widths: &BTreeMap<u16, i64>) -> Vec<Object> {
     let mut out = Vec::new();
-    let mut run_start: Option<u16> = None;
-    let mut run_vals: Vec<Object> = Vec::new();
-    let mut prev_gid: u16 = 0;
-
-    for (&gid, &w) in widths {
-        if let Some(start) = run_start {
-            if gid == prev_gid.saturating_add(1) {
-                run_vals.push(Object::Integer(w));
-                prev_gid = gid;
-                continue;
-            }
-            out.push(Object::Integer(i64::from(start)));
-            out.push(Object::Array(std::mem::take(&mut run_vals)));
-        }
-        run_start = Some(gid);
-        prev_gid = gid;
-        run_vals.push(Object::Integer(w));
-    }
-    if let Some(start) = run_start {
+    for (start, vals) in super::font_subset::contiguous_cid_width_runs(widths) {
         out.push(Object::Integer(i64::from(start)));
-        out.push(Object::Array(run_vals));
+        out.push(Object::Array(
+            vals.into_iter().map(Object::Integer).collect(),
+        ));
     }
     out
 }

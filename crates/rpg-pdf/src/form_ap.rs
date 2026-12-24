@@ -1,8 +1,10 @@
 //! ISO 32000 `/AP /N` Form XObject appearance stream builders and shared AcroForm
-//! field-flag bitmasks used by both [`crate::forms`] and [`crate::form_design`].
+//! field-flag bitmasks used by both [`crate::forms`] and [`crate::form_design`],
+//! supporting full CJK/Unicode text subsets and 0°/90°/180°/270° rotated pages.
 
+use crate::ap_font::{ApFontSet, ApUsedFonts};
 use crate::incremental::{IncrementalWriter, PdfObj};
-use crate::pdf_util::{append_ellipse_ops, pdf_ascii_literal};
+use crate::pdf_util::{append_ellipse_ops, emit_oriented_ap};
 use rpg_model::Rotation;
 use std::fmt::Write as _;
 
@@ -14,50 +16,6 @@ pub(crate) const FLAG_PUSHBUTTON: u32 = 1 << 16;
 pub(crate) const FLAG_COMBO: u32 = 1 << 17;
 pub(crate) const FLAG_EDITABLE_CHOICE: u32 = 1 << 18;
 
-/// Emit a Form XObject whose internal drawing space `(disp_w, disp_h)` is upright
-/// in display orientation and rotated cleanly via `/Matrix` when the page has `/Rotate`.
-fn emit_oriented_ap(
-    writer: &mut IncrementalWriter,
-    disp_w: f32,
-    disp_h: f32,
-    rotation: Rotation,
-    resources: PdfObj,
-    data: Vec<u8>,
-    compress: bool,
-) -> u32 {
-    let matrix = match rotation {
-        Rotation::Deg0 => None,
-        Rotation::Deg90 => Some([0.0_f64, 1.0, -1.0, 0.0, f64::from(disp_h), 0.0]),
-        Rotation::Deg180 => Some([-1.0, 0.0, 0.0, -1.0, f64::from(disp_w), f64::from(disp_h)]),
-        Rotation::Deg270 => Some([0.0, -1.0, 1.0, 0.0, 0.0, f64::from(disp_w)]),
-    };
-    let mut dict = vec![
-        (b"Type".to_vec(), PdfObj::name("XObject")),
-        (b"Subtype".to_vec(), PdfObj::name("Form")),
-        (
-            b"BBox".to_vec(),
-            PdfObj::Array(vec![
-                PdfObj::Int(0),
-                PdfObj::Int(0),
-                PdfObj::Real(f64::from(disp_w)),
-                PdfObj::Real(f64::from(disp_h)),
-            ]),
-        ),
-        (b"Resources".to_vec(), resources),
-    ];
-    if let Some(m) = matrix {
-        dict.push((
-            b"Matrix".to_vec(),
-            PdfObj::Array(m.into_iter().map(PdfObj::Real).collect()),
-        ));
-    }
-    writer.add_object(PdfObj::Stream {
-        dict,
-        data,
-        compress,
-    })
-}
-
 pub(crate) fn emit_text_widget_ap(
     writer: &mut IncrementalWriter,
     value: &str,
@@ -65,8 +23,10 @@ pub(crate) fn emit_text_widget_ap(
     w: f32,
     h: f32,
     rotation: Rotation,
-    helv_font_id: u32,
+    fonts: &ApFontSet,
 ) -> u32 {
+    let w = if w.is_finite() { w.max(8.0) } else { 120.0 };
+    let h = if h.is_finite() { h.max(8.0) } else { 22.0 };
     let fs = if multiline {
         11.0_f32.min((h * 0.45).max(7.0))
     } else {
@@ -83,29 +43,37 @@ pub(crate) fn emit_text_widget_ap(
     let clip_h = (h - 3.0).max(1.0);
     let _ = writeln!(
         ops,
-        "/Tx BMC q 2 1.5 {clip_w:.2} {clip_h:.2} re W n BT /Helv {fs:.1} Tf 0.1 0.12 0.18 rg"
+        "/Tx BMC q 2 1.5 {clip_w:.2} {clip_h:.2} re W n BT 0.1 0.12 0.18 rg"
     );
+    let mut used = ApUsedFonts::default();
     if multiline {
         let leading = fs * 1.25;
+        let max_lines = ((h / leading).ceil() as usize).clamp(1, 256);
         let mut y = (h - fs - 3.0).max(2.0);
-        for line in value.lines() {
+        for line in fonts.wrap_text(value, fs, (w - 8.0).max(fs), max_lines) {
             if y < 1.0 {
                 break;
             }
-            let safe = pdf_ascii_literal(line);
-            let _ = writeln!(ops, "1 0 0 1 4 {y:.2} Tm ({safe}) Tj");
+            let _ = writeln!(ops, "1 0 0 1 4 {y:.2} Tm");
+            fonts.emit_text_line(&mut ops, &line, fs, None, &mut used);
             y -= leading;
         }
     } else {
-        let safe = pdf_ascii_literal(&value.replace(['\r', '\n'], " "));
+        let single: String = value
+            .chars()
+            .take(1024)
+            .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+            .collect();
         let baseline = ((h - fs) * 0.5 + 1.5).max(2.0);
-        let _ = writeln!(ops, "4 {baseline:.2} Td ({safe}) Tj");
+        let _ = writeln!(ops, "1 0 0 1 4 {baseline:.2} Tm");
+        fonts.emit_text_line(&mut ops, &single, fs, Some((w - 8.0).max(fs)), &mut used);
     }
     ops.push_str("ET Q EMC\n");
-    let res = PdfObj::dict(vec![(
-        "Font",
-        PdfObj::dict(vec![("Helv", PdfObj::Ref(helv_font_id, 0))]),
-    )]);
+    let mut font_entries = used.font_dict_entries(fonts);
+    if font_entries.is_empty() && fonts.helv_font_id != 0 {
+        font_entries.push((b"Helv".to_vec(), PdfObj::Ref(fonts.helv_font_id, 0)));
+    }
+    let res = PdfObj::dict(vec![("Font", PdfObj::Dict(font_entries))]);
     emit_oriented_ap(writer, w, h, rotation, res, ops.into_bytes(), true)
 }
 
@@ -116,11 +84,13 @@ pub(crate) fn emit_checkbox_ap(
     h: f32,
     rotation: Rotation,
 ) -> u32 {
+    let w = if w.is_finite() { w.max(8.0) } else { 14.0 };
+    let h = if h.is_finite() { h.max(8.0) } else { 14.0 };
     let mut ops = String::new();
     if checked {
         let _ = writeln!(
             ops,
-            "q 0.18 0.40 0.88 rg 0.5 0.5 {:.2} {:.2} re f 1 1 1 RG {:.2} w 1 J 1 j {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l S Q",
+            "q 0.776 0.133 0.169 rg 0.5 0.5 {:.2} {:.2} re f 1 1 1 RG {:.2} w 1 J 1 j {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l S Q",
             (w - 1.0).max(2.0),
             (h - 1.0).max(2.0),
             (w.min(h) * 0.14).clamp(1.2, 3.0),
@@ -157,6 +127,8 @@ pub(crate) fn emit_radio_ap(
     h: f32,
     rotation: Rotation,
 ) -> u32 {
+    let w = if w.is_finite() { w.max(8.0) } else { 14.0 };
+    let h = if h.is_finite() { h.max(8.0) } else { 14.0 };
     let r = (w.min(h) * 0.45).max(2.0);
     let cx = w * 0.5;
     let cy = h * 0.5;
@@ -164,7 +136,7 @@ pub(crate) fn emit_radio_ap(
     append_ellipse_ops(&mut ops, cx, cy, r, r, "B");
     if selected {
         let ir = r * 0.52;
-        ops.push_str("0.18 0.40 0.88 rg ");
+        ops.push_str("0.776 0.133 0.169 rg ");
         append_ellipse_ops(&mut ops, cx, cy, ir, ir, "f");
     }
     ops.push_str("Q\n");
@@ -185,34 +157,42 @@ pub(crate) fn emit_signature_placeholder_ap(
     w: f32,
     h: f32,
     rotation: Rotation,
-    helv_font_id: u32,
+    fonts: &ApFontSet,
 ) -> u32 {
+    let w = if w.is_finite() { w.max(12.0) } else { 160.0 };
+    let h = if h.is_finite() { h.max(12.0) } else { 44.0 };
     let fs = (h * 0.30).clamp(8.0, 12.0);
-    let safe = pdf_ascii_literal(if label.trim().is_empty() {
+    let caption = if label.trim().is_empty() {
         "Digital Signature"
     } else {
         label
-    });
+    };
     let mut ops = String::new();
     let _ = writeln!(
         ops,
-        "q 0.94 0.97 1 rg 0.16 0.42 0.86 RG 1.1 w [4 2] 0 d 0.8 0.8 {:.2} {:.2} re B",
+        "q 0.99 0.96 0.96 rg 0.776 0.133 0.169 RG 1.1 w [4 2] 0 d 0.8 0.8 {:.2} {:.2} re B",
         (w - 1.6).max(2.0),
         (h - 1.6).max(2.0)
     );
     let _ = writeln!(
         ops,
-        "[] 0 d 0.16 0.42 0.86 rg 0.8 0.8 4.0 {:.2} re f",
+        "[] 0 d 0.776 0.133 0.169 rg 0.8 0.8 4.0 {:.2} re f",
         (h - 1.6).max(2.0)
     );
+    let clip_w = (w - 8.0).max(2.0);
+    let clip_h = (h - 4.0).max(2.0);
+    let baseline = ((h - fs) * 0.5 + 1.5).max(3.0);
     let _ = writeln!(
         ops,
-        "BT /Helv {fs:.1} Tf 0.14 0.30 0.62 rg 10 {:.2} Td ({safe}) Tj ET Q",
-        ((h - fs) * 0.5 + 1.5).max(3.0)
+        "q 6 2 {clip_w:.2} {clip_h:.2} re W n BT 0.55 0.10 0.14 rg 1 0 0 1 10 {baseline:.2} Tm"
     );
-    let res = PdfObj::dict(vec![(
-        "Font",
-        PdfObj::dict(vec![("Helv", PdfObj::Ref(helv_font_id, 0))]),
-    )]);
+    let mut used = ApUsedFonts::default();
+    fonts.emit_text_line(&mut ops, caption, fs, Some((w - 14.0).max(fs)), &mut used);
+    ops.push_str("ET Q Q\n");
+    let mut font_entries = used.font_dict_entries(fonts);
+    if font_entries.is_empty() && fonts.helv_font_id != 0 {
+        font_entries.push((b"Helv".to_vec(), PdfObj::Ref(fonts.helv_font_id, 0)));
+    }
+    let res = PdfObj::dict(vec![("Font", PdfObj::Dict(font_entries))]);
     emit_oriented_ap(writer, w, h, rotation, res, ops.into_bytes(), true)
 }

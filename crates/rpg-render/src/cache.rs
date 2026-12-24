@@ -82,7 +82,9 @@ impl ByteBudgetCache {
             inner.bytes_used = inner.bytes_used.saturating_sub(evicted.byte_len());
         }
         inner.bytes_used = inner.bytes_used.saturating_add(size);
-        inner.lru.put(tile.key, tile);
+        if let Some((_, evicted)) = inner.lru.push(tile.key, tile) {
+            inner.bytes_used = inner.bytes_used.saturating_sub(evicted.byte_len());
+        }
     }
 
     /// Remove all cached tiles.
@@ -128,6 +130,7 @@ mod tests {
                 tile_y: 0,
                 tile_size: 512,
                 theme: RenderTheme::Normal,
+                include_annotations: true,
             };
             cache.insert(TileBitmap {
                 key,

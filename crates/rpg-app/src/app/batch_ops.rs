@@ -51,6 +51,90 @@ impl RpgApp {
         }
     }
 
+    pub(super) fn batch_pick_p12_dialog(&mut self) {
+        if !self.interactive {
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("PKCS#12 Keystore", &["p12", "pfx"])
+            .pick_file()
+        {
+            self.batch_state.p12_path = Some(path);
+        }
+    }
+
+    pub(super) fn batch_open_output_dir(&mut self) {
+        let Some(dir) = self.batch_state.out_dir.clone() else {
+            return;
+        };
+        if !self.interactive {
+            return;
+        }
+        let Ok(canon) = std::fs::canonicalize(&dir) else {
+            self.notify(self.locale.pick(
+                "输出目录不存在或无法访问",
+                "Output directory does not exist or is inaccessible",
+            ));
+            return;
+        };
+        if !canon.is_dir() {
+            self.notify(
+                self.locale
+                    .pick("所选输出路径不是文件夹", "Output path is not a directory"),
+            );
+            return;
+        }
+        let open_target = super::file_ops::strip_win_verbatim(canon);
+        #[cfg(target_os = "linux")]
+        let res = std::process::Command::new("xdg-open")
+            .arg(&open_target)
+            .spawn();
+        #[cfg(target_os = "macos")]
+        let res = std::process::Command::new("open").arg(&open_target).spawn();
+        #[cfg(target_os = "windows")]
+        let res = std::process::Command::new("explorer")
+            .arg(&open_target)
+            .spawn();
+        match res {
+            Ok(mut child) => {
+                let _ = std::thread::Builder::new()
+                    .name("rpg-open-dir-reaper".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+            }
+            Err(err) => {
+                self.notify(format!(
+                    "{}: {err}",
+                    self.locale
+                        .pick("无法打开输出目录", "Failed to open output folder")
+                ));
+            }
+        }
+    }
+
+    pub(super) fn batch_retry_failed(&mut self) {
+        if self.batch_state.running {
+            return;
+        }
+        let failed: Vec<PathBuf> = self
+            .batch_state
+            .items
+            .iter()
+            .filter(|r| matches!(r.status, BatchItemStatus::Failed(_)))
+            .map(|r| r.input_path.clone())
+            .filter(|p| p.as_os_str() != "<batch>")
+            .collect();
+        if failed.is_empty() {
+            self.notify(
+                self.locale
+                    .pick("没有可重试的失败项", "No failed items to retry"),
+            );
+            return;
+        }
+        self.batch_start_with_inputs(failed);
+    }
+
     pub(super) fn batch_load_recipe_dialog(&mut self) {
         if !self.interactive {
             return;
@@ -110,6 +194,11 @@ impl RpgApp {
     }
 
     pub(super) fn batch_start_run(&mut self) {
+        let inputs = self.batch_state.inputs.clone();
+        self.batch_start_with_inputs(inputs);
+    }
+
+    fn batch_start_with_inputs(&mut self, inputs: Vec<PathBuf>) {
         if self.batch_state.running {
             return;
         }
@@ -120,11 +209,10 @@ impl RpgApp {
             );
             return;
         };
-        if self.batch_state.inputs.is_empty() || self.batch_state.steps.is_empty() {
+        if inputs.is_empty() || self.batch_state.steps.is_empty() {
             return;
         }
 
-        let inputs = self.batch_state.inputs.clone();
         let glob = (!self.batch_state.glob_pattern.trim().is_empty())
             .then(|| self.batch_state.glob_pattern.trim().to_owned());
         let recipe = self.build_batch_recipe();
@@ -159,16 +247,21 @@ impl RpgApp {
                         &worker_token,
                     )
                 }));
-                if let Ok(Err(err)) = res {
+                let fail_msg = match res {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(err)) => Some(err.to_string()),
+                    Err(_) => Some("unexpected internal batch worker error".to_owned()),
+                };
+                if let Some(detail) = fail_msg {
                     let _ = tx.send(BatchEvent::ItemFinished {
                         result: BatchItemResult {
                             index: 0,
                             input_path: PathBuf::from("<batch>"),
                             output_paths: Vec::new(),
-                            status: BatchItemStatus::Failed(err.to_string()),
+                            status: BatchItemStatus::Failed(detail.clone()),
                             steps_completed: 0,
                             elapsed_ms: 0,
-                            detail: err.to_string(),
+                            detail,
                         },
                     });
                     wake();

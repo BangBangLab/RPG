@@ -127,56 +127,7 @@ pub fn rewrite_page_plan_bytes(
     };
 
     for entry in plan.entries() {
-        let page_id = match entry {
-            PagePlanEntry::Source {
-                source_page,
-                extra_rotation,
-                crop_override,
-            } => rewrite.materialize_source_page(*source_page, *extra_rotation, *crop_override)?,
-            PagePlanEntry::Blank {
-                width_pt,
-                height_pt,
-            } => {
-                let content_id = rewrite
-                    .ldoc
-                    .add_object(Stream::new(dictionary! {}, Vec::new()));
-                rewrite.ldoc.add_object(dictionary! {
-                    "Type" => "Page",
-                    "Parent" => pages_root_id,
-                    "MediaBox" => vec![
-                        Object::Real(0.0),
-                        Object::Real(0.0),
-                        Object::Real(*width_pt),
-                        Object::Real(*height_pt),
-                    ],
-                    "Resources" => dictionary! {},
-                    "Contents" => content_id,
-                })
-            }
-            PagePlanEntry::InsertedImage {
-                width_pt,
-                height_pt,
-                image_bytes,
-            } => add_image_page(
-                rewrite.ldoc,
-                pages_root_id,
-                *width_pt,
-                *height_pt,
-                image_bytes,
-            )?,
-            PagePlanEntry::ExternalPdfPage {
-                source_path,
-                source_page,
-                extra_rotation,
-                crop_override,
-                ..
-            } => rewrite.materialize_external_page(
-                source_path,
-                *source_page,
-                *extra_rotation,
-                *crop_override,
-            )?,
-        };
+        let page_id = rewrite.materialize_entry(entry)?;
         kept_page_ids.insert(page_id);
         new_kids.push(Object::Reference(page_id));
     }
@@ -229,6 +180,59 @@ struct RewriteCtx<'a> {
 }
 
 impl RewriteCtx<'_> {
+    fn materialize_entry(&mut self, entry: &PagePlanEntry) -> Result<ObjectId, PdfError> {
+        match entry {
+            PagePlanEntry::Source {
+                source_page,
+                extra_rotation,
+                crop_override,
+            } => self.materialize_source_page(*source_page, *extra_rotation, *crop_override),
+            PagePlanEntry::Blank {
+                width_pt,
+                height_pt,
+            } => {
+                let content_id = self
+                    .ldoc
+                    .add_object(Stream::new(dictionary! {}, Vec::new()));
+                Ok(self.ldoc.add_object(dictionary! {
+                    "Type" => "Page",
+                    "Parent" => self.pages_root_id,
+                    "MediaBox" => vec![
+                        Object::Real(0.0),
+                        Object::Real(0.0),
+                        Object::Real(*width_pt),
+                        Object::Real(*height_pt),
+                    ],
+                    "Resources" => dictionary! {},
+                    "Contents" => content_id,
+                }))
+            }
+            PagePlanEntry::InsertedImage {
+                width_pt,
+                height_pt,
+                image_bytes,
+            } => add_image_page(
+                self.ldoc,
+                self.pages_root_id,
+                *width_pt,
+                *height_pt,
+                image_bytes,
+            ),
+            PagePlanEntry::ExternalPdfPage {
+                source_path,
+                source_page,
+                extra_rotation,
+                crop_override,
+                ..
+            } => self.materialize_external_page(
+                source_path,
+                *source_page,
+                *extra_rotation,
+                *crop_override,
+            ),
+        }
+    }
+
     fn alloc_page_copy(&mut self, orig_id: ObjectId) -> Result<(ObjectId, bool), PdfError> {
         let count = self.used_source_ids.entry(orig_id).or_insert(0);
         let is_dup = *count > 0;
@@ -407,9 +411,37 @@ fn clone_page_annots_for_duplicate(ldoc: &mut LopdfDoc, page_id: ObjectId) {
     }
 }
 
-/// Split `doc` into multiple independent PDFs according to `ranges`, pruning unreferenced objects.
-pub fn split_pdf(
+/// Validate and sanitize a split output filename prefix, supporting Unicode/CJK
+/// names while rejecting path traversal, separators, and forbidden filesystem chars.
+pub fn sanitize_split_prefix(prefix: &str) -> Result<String, PdfError> {
+    let trimmed = prefix.trim();
+    if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
+        return Err(PdfError::Invalid(format!(
+            "invalid split output filename prefix `{prefix}`"
+        )));
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                && (c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
+        })
+        .collect();
+    let safe = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if safe.is_empty() || safe.contains("..") {
+        return Err(PdfError::Invalid(format!(
+            "invalid split output filename prefix `{prefix}`"
+        )));
+    }
+    Ok(safe.to_owned())
+}
+
+/// Split `doc` according to an arbitrary [`PagePlan`] (honoring pending organizer
+/// reorder/rotate/crop/insert/delete edits) and `ranges`, pruning unreferenced objects.
+pub fn split_page_plan(
     doc: &PdfDocument,
+    base_plan: &PagePlan,
     ranges: &[PageRangeSpec],
     out_dir: &Path,
     prefix: &str,
@@ -419,32 +451,39 @@ pub fn split_pdf(
             "at least one page range is required for split".into(),
         ));
     }
-    let safe_prefix: String = prefix
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        .collect();
-    if safe_prefix.is_empty() || safe_prefix.contains("..") {
-        return Err(PdfError::Invalid(format!(
-            "invalid split output filename prefix `{prefix}`"
-        )));
-    }
+    let safe_prefix = sanitize_split_prefix(prefix)?;
     std::fs::create_dir_all(out_dir).map_err(|source| rpg_io::IoError::Fs {
         path: out_dir.to_path_buf(),
         source,
     })?;
+    let base_entries = base_plan.entries();
     let mut written = Vec::with_capacity(ranges.len());
     for (idx, range) in ranges.iter().enumerate() {
-        let mut plan = PagePlan::identity(0);
+        let mut entries = Vec::with_capacity(range.pages().len());
         for &p in range.pages() {
-            plan.entries_mut().push(PagePlanEntry::Source {
-                source_page: p,
-                extra_rotation: Rotation::Deg0,
-                crop_override: None,
-            });
+            let entry = base_entries
+                .get(p.as_usize())
+                .ok_or(PdfError::PageOutOfRange {
+                    page: p,
+                    total: base_entries.len(),
+                })?;
+            entries.push(entry.clone());
         }
+        let sub_plan = PagePlan::from_entries(entries);
         let target = out_dir.join(format!("{safe_prefix}-{:03}.pdf", idx + 1));
-        apply_page_plan_rewrite(doc, &plan, &target, None)?;
+        apply_page_plan_rewrite(doc, &sub_plan, &target, None)?;
         written.push(target);
     }
     Ok(written)
+}
+
+/// Split `doc` into multiple independent PDFs according to `ranges`, pruning unreferenced objects.
+pub fn split_pdf(
+    doc: &PdfDocument,
+    ranges: &[PageRangeSpec],
+    out_dir: &Path,
+    prefix: &str,
+) -> Result<Vec<PathBuf>, PdfError> {
+    let identity = PagePlan::identity(doc.page_count());
+    split_page_plan(doc, &identity, ranges, out_dir, prefix)
 }

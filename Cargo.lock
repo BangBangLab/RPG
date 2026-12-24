@@ -3674,13 +3674,14 @@ dependencies = [
 
 [[package]]
 name = "rpg-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "eframe",
  "egui-phosphor",
  "image",
  "lopdf",
+ "lru",
  "rfd",
  "rpg-batch",
  "rpg-convert",
@@ -3693,14 +3694,17 @@ dependencies = [
  "rpg-render",
  "rpg-security",
  "rpg-text",
+ "serde",
+ "serde_json",
  "sys-locale",
  "tempfile",
+ "unicode-segmentation",
  "zeroize",
 ]
 
 [[package]]
 name = "rpg-batch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "csv",
  "krilla",
@@ -3720,7 +3724,7 @@ dependencies = [
 
 [[package]]
 name = "rpg-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "image",
@@ -3742,7 +3746,7 @@ dependencies = [
 
 [[package]]
 name = "rpg-convert"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "calamine",
@@ -3772,7 +3776,7 @@ dependencies = [
 
 [[package]]
 name = "rpg-diff"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "image",
@@ -3790,7 +3794,7 @@ dependencies = [
 
 [[package]]
 name = "rpg-edit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "lopdf",
  "rpg-io",
@@ -3803,7 +3807,7 @@ dependencies = [
 
 [[package]]
 name = "rpg-io"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "lru",
  "memmap2",
@@ -3811,11 +3815,12 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.23",
+ "ttf-parser",
 ]
 
 [[package]]
 name = "rpg-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "thiserror 2.0.23",
@@ -3824,7 +3829,7 @@ dependencies = [
 
 [[package]]
 name = "rpg-ocr"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "image",
  "krilla",
@@ -3842,7 +3847,7 @@ dependencies = [
 
 [[package]]
 name = "rpg-pdf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "getrandom 0.2.17",
@@ -3865,7 +3870,7 @@ dependencies = [
 
 [[package]]
 name = "rpg-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hayro",
  "hayro-cmap",
@@ -3882,7 +3887,7 @@ dependencies = [
 
 [[package]]
 name = "rpg-security"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cms",
  "const-oid",
@@ -3913,7 +3918,7 @@ dependencies = [
 
 [[package]]
 name = "rpg-text"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hayro-cmap",
  "hayro-interpret",
@@ -3923,6 +3928,7 @@ dependencies = [
  "memchr",
  "parking_lot",
  "regex",
+ "rpg-io",
  "rpg-model",
  "rpg-pdf",
  "thiserror 2.0.23",

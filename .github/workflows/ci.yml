@@ -38,11 +38,21 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends fonts-noto-cjk fonts-dejavu-core
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk fonts-dejavu-core fonts-liberation2
       - name: Install Rust
         run: |
           rustup toolchain install ${{ env.RUST_VERSION }} --profile minimal --component rustfmt,clippy
           rustup default ${{ env.RUST_VERSION }}
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ci-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ci-${{ runner.os }}-${{ env.RUST_VERSION }}-
       - name: Check formatting
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check

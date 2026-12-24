@@ -13,6 +13,7 @@ use rpg_model::{
 use std::path::PathBuf;
 use zeroize::Zeroizing;
 
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub(crate) fn cmd_batch(args: &[String]) -> Result<()> {
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut out_dir: Option<PathBuf> = None;

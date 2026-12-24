@@ -216,6 +216,7 @@ pub(crate) fn cmd_search(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub(crate) fn cmd_ocr(args: &[String]) -> Result<()> {
     let mut path: Option<PathBuf> = None;
     let mut out_pdf: Option<PathBuf> = None;

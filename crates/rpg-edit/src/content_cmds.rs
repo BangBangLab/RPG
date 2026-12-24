@@ -33,27 +33,59 @@ impl EditCommand for AddTextBlockCmd {
     }
 }
 
+/// Edit category preventing formatting or geometry actions from collapsing into typing undo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditOpKind {
+    /// Interactive text insertion/deletion burst (coalesces within 700ms).
+    Typing,
+    /// Discrete formatting toggle or style property change (never merges into typing).
+    Formatting,
+    /// Continuous formatting drag (size/leading/color slider; coalesces within 700ms).
+    FormattingDrag,
+    /// Box move/resize geometry update (coalesces only with geometry updates).
+    Geometry,
+    /// Generic non-coalescing block update.
+    Other,
+}
+
 /// Command updating an existing or newly added text block (text, position, size, style, or deletion).
 pub struct UpdateTextBlockCmd {
     next: EditableTextBlock,
     prev: Option<EditableTextBlock>,
     prev_dirty: bool,
+    kind: EditOpKind,
     label: String,
 }
 
 impl UpdateTextBlockCmd {
-    /// Create a reversible text-block modification command.
+    /// Create a reversible text-block modification command (`EditOpKind::Other`).
     #[must_use]
     pub fn new(next: EditableTextBlock) -> Self {
+        Self::with_kind(next, EditOpKind::Other)
+    }
+
+    /// Create a reversible text-block modification command tagged with an [`EditOpKind`].
+    #[must_use]
+    pub fn with_kind(next: EditableTextBlock, kind: EditOpKind) -> Self {
         let label = if next.deleted {
             format!("Delete text block on page {}", next.page.to_number())
         } else {
-            format!("Edit text block on page {}", next.page.to_number())
+            match kind {
+                EditOpKind::Typing => format!("Type text on page {}", next.page.to_number()),
+                EditOpKind::Formatting | EditOpKind::FormattingDrag => {
+                    format!("Format text on page {}", next.page.to_number())
+                }
+                EditOpKind::Geometry => {
+                    format!("Resize/move text on page {}", next.page.to_number())
+                }
+                EditOpKind::Other => format!("Edit text block on page {}", next.page.to_number()),
+            }
         };
         Self {
             next,
             prev: None,
             prev_dirty: false,
+            kind,
             label,
         }
     }
@@ -78,9 +110,13 @@ impl EditCommand for UpdateTextBlockCmd {
     }
 
     fn coalesce_with(&mut self, next: &dyn EditCommand) -> bool {
+        if matches!(self.kind, EditOpKind::Formatting | EditOpKind::Other) {
+            return false;
+        }
         if let Some(other) = next.as_any().downcast_ref::<Self>()
             && other.next.id == self.next.id
             && other.next.deleted == self.next.deleted
+            && other.kind == self.kind
         {
             self.next = other.next.clone();
             return true;

@@ -13,7 +13,7 @@ use krilla::metadata::Metadata;
 use krilla::page::PageSettings;
 use krilla::paint::Fill;
 use krilla::text::{Font, TextDirection};
-use rpg_io::{FontRole, atomic_write, shared_font_ref};
+use rpg_io::{FontRole, atomic_write, shared_font_face};
 use rpg_model::{DiffReport, PageDiffStatus};
 use std::path::Path;
 use std::sync::Arc;
@@ -25,15 +25,15 @@ struct ReportFonts {
 
 impl ReportFonts {
     fn load() -> Result<Self, DiffError> {
-        let latin_data = shared_font_ref(FontRole::LatinRegular)
-            .or_else(|| shared_font_ref(FontRole::CjkRegular))
+        let (latin_data, latin_idx) = shared_font_face(FontRole::LatinRegular)
+            .or_else(|| shared_font_face(FontRole::CjkRegular))
             .ok_or_else(|| {
                 DiffError::Report("no TrueType font available for Diff PDF export".into())
             })?;
-        let latin = Font::new(Arc::clone(latin_data).into(), 0)
+        let latin = Font::new(Arc::clone(latin_data).into(), latin_idx)
             .ok_or_else(|| DiffError::Report("failed to load Latin font for Diff PDF".into()))?;
-        let cjk =
-            shared_font_ref(FontRole::CjkRegular).and_then(|d| Font::new(Arc::clone(d).into(), 0));
+        let cjk = shared_font_face(FontRole::CjkRegular)
+            .and_then(|(d, idx)| Font::new(Arc::clone(d).into(), idx));
         Ok(Self { latin, cjk })
     }
 
@@ -48,6 +48,7 @@ impl ReportFonts {
 }
 
 /// Write an Annotated Diff PDF report via `krilla` (summary cover + modified page heatmaps).
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub fn write_diff_report_pdf(
     report: &DiffReport,
     ctx: &ReportRenderContext<'_>,

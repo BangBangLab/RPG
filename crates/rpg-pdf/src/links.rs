@@ -1,15 +1,23 @@
-//! Per-page interactive link annotation extraction.
+//! Per-page interactive link annotation extraction with lazy destination map evaluation.
 
-use crate::outline::{build_page_object_map, resolve_destination};
+use crate::outline::{NamedDestMap, resolve_destination_lazy};
 use crate::pdf_util::{decode_pdf_text_string, hayro_rect_to_pdf};
 use hayro_syntax::Pdf;
-use hayro_syntax::object::{Array, Dict, Name, Rect as HayroRect, String as PdfString};
+use hayro_syntax::object::{
+    Array, Dict, Name, ObjectIdentifier, Rect as HayroRect, String as PdfString,
+};
 use rpg_model::{LinkTarget, PageIndex, PageLink, PageMetrics};
+use std::collections::HashMap;
 
-/// Extract internal (`/GoTo`, `/Dest`) and external (`/URI`) link annotations on `page`.
-pub(crate) fn extract_page_links(
+/// Extract internal (`/GoTo`, `/Dest`, named destinations) and external (`/URI`) links on `page`.
+///
+/// Bails out immediately when the page has no `/Annots` and evaluates `get_page_map` /
+/// `get_named_dests` lazily only when an internal or named link destination is present.
+pub(crate) fn extract_page_links<'a>(
     pdf: &Pdf,
     page: PageIndex,
+    get_page_map: impl Fn() -> &'a HashMap<ObjectIdentifier, PageIndex>,
+    get_named_dests: impl Fn() -> &'a NamedDestMap,
     all_metrics: &[PageMetrics],
 ) -> Vec<PageLink> {
     let Some(metrics) = all_metrics.get(page.as_usize()) else {
@@ -22,7 +30,6 @@ pub(crate) fn extract_page_links(
         return Vec::new();
     };
 
-    let page_map = build_page_object_map(pdf);
     let transform = metrics.transform();
     let mut links = Vec::new();
 
@@ -54,7 +61,8 @@ pub(crate) fn extract_page_links(
             }
         }
 
-        let (target_page, top) = resolve_destination(&annot, &page_map, all_metrics);
+        let (target_page, top) =
+            resolve_destination_lazy(&annot, &get_page_map, &get_named_dests, all_metrics);
         if let Some(target_page) = target_page {
             links.push(PageLink {
                 rect: page_rect,

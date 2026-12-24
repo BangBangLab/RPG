@@ -7,7 +7,7 @@ use crate::incremental::{
 };
 use hayro_syntax::object::{Array, Dict, MaybeRef, Rect as HayroRect};
 use lopdf::{Document as LopdfDoc, Object, ObjectId};
-use rpg_model::{PageIndex, PdfRect};
+use rpg_model::{PageIndex, PdfRect, Rotation};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Cursor;
@@ -232,21 +232,48 @@ pub(crate) fn emit_form_xobject(
     data: Vec<u8>,
     compress: bool,
 ) -> u32 {
+    emit_oriented_ap(writer, w, h, Rotation::Deg0, resources, data, compress)
+}
+
+/// Emit a Form XObject whose internal drawing space `(disp_w, disp_h)` is upright
+/// in display orientation and rotated cleanly via `/Matrix` when the page has `/Rotate`.
+pub(crate) fn emit_oriented_ap(
+    writer: &mut IncrementalWriter,
+    disp_w: f32,
+    disp_h: f32,
+    rotation: Rotation,
+    resources: PdfObj,
+    data: Vec<u8>,
+    compress: bool,
+) -> u32 {
+    let matrix = match rotation {
+        Rotation::Deg0 => None,
+        Rotation::Deg90 => Some([0.0_f64, 1.0, -1.0, 0.0, f64::from(disp_h), 0.0]),
+        Rotation::Deg180 => Some([-1.0, 0.0, 0.0, -1.0, f64::from(disp_w), f64::from(disp_h)]),
+        Rotation::Deg270 => Some([0.0, -1.0, 1.0, 0.0, 0.0, f64::from(disp_w)]),
+    };
+    let mut dict = vec![
+        (b"Type".to_vec(), PdfObj::name("XObject")),
+        (b"Subtype".to_vec(), PdfObj::name("Form")),
+        (
+            b"BBox".to_vec(),
+            PdfObj::Array(vec![
+                PdfObj::Int(0),
+                PdfObj::Int(0),
+                PdfObj::Real(f64::from(disp_w)),
+                PdfObj::Real(f64::from(disp_h)),
+            ]),
+        ),
+        (b"Resources".to_vec(), resources),
+    ];
+    if let Some(m) = matrix {
+        dict.push((
+            b"Matrix".to_vec(),
+            PdfObj::Array(m.into_iter().map(PdfObj::Real).collect()),
+        ));
+    }
     writer.add_object(PdfObj::Stream {
-        dict: vec![
-            (b"Type".to_vec(), PdfObj::name("XObject")),
-            (b"Subtype".to_vec(), PdfObj::name("Form")),
-            (
-                b"BBox".to_vec(),
-                PdfObj::Array(vec![
-                    PdfObj::Int(0),
-                    PdfObj::Int(0),
-                    PdfObj::Real(f64::from(w)),
-                    PdfObj::Real(f64::from(h)),
-                ]),
-            ),
-            (b"Resources".to_vec(), resources),
-        ],
+        dict,
         data,
         compress,
     })

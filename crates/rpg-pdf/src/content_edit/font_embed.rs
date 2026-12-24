@@ -1,30 +1,28 @@
-//! Compact subsetted Unicode/CJK Type0 (`Identity-H` + `/ToUnicode` CMap) and
+//! Tier-2 compact Unicode/CJK Type0 (`Identity-H` + `/ToUnicode` CMap) and
 //! Standard-14 WinAnsi font embedder for direct PDF content editing.
 //!
-//! Allocates collision-free `/Resources /Font` keys and ISO 32000-1 §9.6.4
-//! distinct 6-letter subset prefixes so multi-save editing sessions never
-//! overwrite or corrupt previously embedded font subsets.
+//! Tier-1 original PDF font reuse lives in [`super::orig_font`]; backend-agnostic
+//! font subsetting lives in [`super::font_subset`].
 
-use super::cmap::{
-    build_cid_widths_array, build_tounicode_cmap, compute_subset_tag, unicode_to_winansi,
-};
+use super::cmap::{build_cid_widths_array, unicode_to_winansi};
+use super::font_subset::{PreparedFontSubset, SubsetBuildSpec, build_font_subset};
+use super::orig_font::OriginalFontEncoder;
 use crate::error::PdfError;
-use crate::pdf_util::pdf_ascii_literal;
 use crate::stream_geom::alloc_unique_resource_name;
 use lopdf::{Document as LopdfDoc, Object, ObjectId, Stream, StringFormat, dictionary};
-use rpg_io::{FontRole, shared_font_ref};
+use rpg_io::{FontRole, shared_font_face};
 use rpg_model::TextFontFamily;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
-use subsetter::{GlyphRemapper, subset};
-use ttf_parser::{Face, RawFace, Tag};
+use ttf_parser::Face;
 
-/// Logical font slot separating family, bold weight, and Latin vs CJK script fallback.
+/// Logical font slot separating family, bold, italic, and Latin vs CJK fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct FontSlot {
     pub family: TextFontFamily,
     pub bold: bool,
+    pub italic: bool,
     pub cjk_fallback: bool,
 }
 
@@ -36,22 +34,32 @@ impl FontSlot {
             TextFontFamily::Serif => "R",
             TextFontFamily::Mono => "M",
         };
-        let b = if self.bold { "B" } else { "R" };
+        let w = match (self.bold, self.italic) {
+            (true, true) => "BI",
+            (true, false) => "B",
+            (false, true) => "I",
+            (false, false) => "R",
+        };
         let c = if self.cjk_fallback { "C" } else { "L" };
-        format!("RpgEdit{fam}{b}{c}")
+        format!("RpgEdit{fam}{w}{c}")
     }
 }
 
-/// Embedded font ready to encode UTF-8 text into PDF `Tj` string operands.
+/// Embedded Tier-2 font ready to encode UTF-8 text into PDF `Tj` string operands.
 pub(crate) enum EmbeddedFont {
     /// Compact subsetted Type0 CID font (`Identity-H` + `/ToUnicode` CMap).
     SubsetType0 {
         obj_id: ObjectId,
         res_name: String,
         char_to_gid: BTreeMap<char, u16>,
+        face_is_italic: bool,
     },
     /// Fallback Standard-14 Type1 font with WinAnsiEncoding.
-    Standard14 { obj_id: ObjectId, res_name: String },
+    Standard14 {
+        obj_id: ObjectId,
+        res_name: String,
+        face_is_italic: bool,
+    },
 }
 
 impl EmbeddedFont {
@@ -64,6 +72,14 @@ impl EmbeddedFont {
     pub(crate) fn resource_name(&self) -> &str {
         match self {
             Self::SubsetType0 { res_name, .. } | Self::Standard14 { res_name, .. } => res_name,
+        }
+    }
+
+    pub(crate) fn face_is_italic(&self) -> bool {
+        match self {
+            Self::SubsetType0 { face_is_italic, .. } | Self::Standard14 { face_is_italic, .. } => {
+                *face_is_italic
+            }
         }
     }
 
@@ -80,27 +96,15 @@ impl EmbeddedFont {
                 hex.push('>');
                 hex
             }
-            Self::Standard14 { .. } => {
-                if text.is_ascii() {
-                    return format!("({})", pdf_ascii_literal(text));
-                }
-                let mut hex = String::with_capacity(text.len() * 2 + 2);
-                hex.push('<');
-                for ch in text.chars() {
-                    let b = unicode_to_winansi(ch).unwrap_or(b' ');
-                    let _ = write!(hex, "{b:02X}");
-                }
-                hex.push('>');
-                hex
-            }
+            Self::Standard14 { .. } => OriginalFontEncoder::encode_text_operand(text),
         }
     }
 }
 
-/// Cached per-slot glyph advance and coverage lookup avoiding repeated `Face::parse`.
 struct CachedMetrics {
+    face: Face<'static>,
     upem: f32,
-    advances: BTreeMap<char, u16>,
+    advances: HashMap<char, Option<u16>>,
 }
 
 /// Collects used glyphs across all edited text runs, measures advances accurately,
@@ -118,11 +122,18 @@ impl FontRegistry {
         }
     }
 
-    /// Resolve which [`FontSlot`] should render `ch` for `(family, bold)`.
-    pub(crate) fn choose_slot(&mut self, family: TextFontFamily, bold: bool, ch: char) -> FontSlot {
+    /// Resolve which [`FontSlot`] should render `ch` for `(family, bold, italic)`.
+    pub(crate) fn choose_slot(
+        &mut self,
+        family: TextFontFamily,
+        bold: bool,
+        italic: bool,
+        ch: char,
+    ) -> FontSlot {
         let primary = FontSlot {
             family,
             bold,
+            italic,
             cjk_fallback: false,
         };
         if self.slot_supports_char(primary, ch) {
@@ -131,6 +142,7 @@ impl FontRegistry {
         let cjk = FontSlot {
             family,
             bold,
+            italic,
             cjk_fallback: true,
         };
         if self.slot_supports_char(cjk, ch) {
@@ -140,30 +152,34 @@ impl FontRegistry {
     }
 
     /// Record all characters in `text` so their glyphs are retained in the font subset.
-    pub(crate) fn register_text(&mut self, family: TextFontFamily, bold: bool, text: &str) {
+    pub(crate) fn register_text(
+        &mut self,
+        family: TextFontFamily,
+        bold: bool,
+        italic: bool,
+        text: &str,
+    ) {
         for ch in text.chars() {
             if ch == '\n' || ch == '\r' {
                 continue;
             }
-            let slot = self.choose_slot(family, bold, ch);
+            let slot = self.choose_slot(family, bold, italic, ch);
             self.used_chars.entry(slot).or_default().insert(ch);
         }
     }
 
-    /// Measure one character's horizontal advance in PDF points at `font_size_pt`.
-    pub(crate) fn char_advance_pt(
+    /// Measure one character's horizontal advance in PDF points at `font_size_pt` using `slot`.
+    pub(crate) fn slot_char_advance_pt(
         &mut self,
-        family: TextFontFamily,
-        bold: bool,
+        slot: FontSlot,
         ch: char,
         font_size_pt: f32,
     ) -> f32 {
-        let slot = self.choose_slot(family, bold, ch);
         if let Some(adv) = self.cached_advance(slot, ch) {
             return adv * font_size_pt;
         }
         if ch.is_ascii() {
-            if family == TextFontFamily::Mono {
+            if slot.family == TextFontFamily::Mono {
                 font_size_pt * 0.60
             } else if ch == ' ' {
                 font_size_pt * 0.28
@@ -173,6 +189,19 @@ impl FontRegistry {
         } else {
             font_size_pt * 1.0
         }
+    }
+
+    /// Measure one character's horizontal advance in PDF points at `font_size_pt`.
+    pub(crate) fn char_advance_pt(
+        &mut self,
+        family: TextFontFamily,
+        bold: bool,
+        italic: bool,
+        ch: char,
+        font_size_pt: f32,
+    ) -> f32 {
+        let slot = self.choose_slot(family, bold, italic, ch);
+        self.slot_char_advance_pt(slot, ch, font_size_pt)
     }
 
     /// Embed all registered slots with collision-free resource names and unique subset prefixes.
@@ -199,45 +228,55 @@ impl FontRegistry {
 
     fn cached_advance(&mut self, slot: FontSlot, ch: char) -> Option<f32> {
         let entry = self.metrics_cache.entry(slot).or_insert_with(|| {
-            let bytes = slot_font_bytes(slot)?;
-            let face = Face::parse(bytes.as_slice(), 0).ok()?;
+            let (bytes, idx) = slot_font_face(slot)?;
+            let face = Face::parse(bytes.as_slice(), idx).ok()?;
+            let upem = f32::from(face.units_per_em().max(1));
             Some(CachedMetrics {
-                upem: f32::from(face.units_per_em().max(1)),
-                advances: BTreeMap::new(),
+                face,
+                upem,
+                advances: HashMap::new(),
             })
         });
         let cached = entry.as_mut()?;
-        if let Some(&adv) = cached.advances.get(&ch) {
-            return Some(f32::from(adv) / cached.upem);
-        }
-        let bytes = slot_font_bytes(slot)?;
-        let face = Face::parse(bytes.as_slice(), 0).ok()?;
-        let gid = face.glyph_index(ch)?;
-        let adv = face
-            .glyph_hor_advance(gid)
-            .unwrap_or(cached.upem as u16 / 2);
-        cached.advances.insert(ch, adv);
-        Some(f32::from(adv) / cached.upem)
+        let adv_opt = *cached.advances.entry(ch).or_insert_with(|| {
+            let gid = cached.face.glyph_index(ch)?;
+            Some(
+                cached
+                    .face
+                    .glyph_hor_advance(gid)
+                    .unwrap_or(cached.upem as u16 / 2),
+            )
+        });
+        adv_opt.map(|adv| f32::from(adv) / cached.upem)
     }
 }
 
-fn slot_font_bytes(slot: FontSlot) -> Option<&'static Arc<Vec<u8>>> {
-    let role = if slot.cjk_fallback {
-        if slot.bold {
-            FontRole::CjkBold
-        } else {
-            FontRole::CjkRegular
+fn slot_font_role(slot: FontSlot) -> FontRole {
+    if slot.cjk_fallback {
+        match (slot.family, slot.bold) {
+            (TextFontFamily::Serif, true) => FontRole::CjkSerifBold,
+            (TextFontFamily::Serif, false) => FontRole::CjkSerifRegular,
+            (_, true) => FontRole::CjkBold,
+            (_, false) => FontRole::CjkRegular,
         }
     } else {
-        match (slot.family, slot.bold) {
-            (TextFontFamily::Mono, _) => FontRole::Mono,
-            // For pure WinAnsi Serif without a dedicated serif system font, embed Standard-14 Times.
-            (TextFontFamily::Serif, _) => return None,
-            (TextFontFamily::Sans, true) => FontRole::LatinBold,
-            (TextFontFamily::Sans, false) => FontRole::LatinRegular,
+        match (slot.family, slot.bold, slot.italic) {
+            (TextFontFamily::Mono, true, _) => FontRole::MonoBold,
+            (TextFontFamily::Mono, false, _) => FontRole::Mono,
+            (TextFontFamily::Serif, true, true) => FontRole::SerifBoldItalic,
+            (TextFontFamily::Serif, true, false) => FontRole::SerifBold,
+            (TextFontFamily::Serif, false, true) => FontRole::SerifItalic,
+            (TextFontFamily::Serif, false, false) => FontRole::SerifRegular,
+            (TextFontFamily::Sans, true, true) => FontRole::LatinBoldItalic,
+            (TextFontFamily::Sans, true, false) => FontRole::LatinBold,
+            (TextFontFamily::Sans, false, true) => FontRole::LatinItalic,
+            (TextFontFamily::Sans, false, false) => FontRole::LatinRegular,
         }
-    };
-    shared_font_ref(role)
+    }
+}
+
+fn slot_font_face(slot: FontSlot) -> Option<(&'static Arc<Vec<u8>>, u32)> {
+    shared_font_face(slot_font_role(slot))
 }
 
 fn embed_slot(
@@ -246,25 +285,40 @@ fn embed_slot(
     chars: &BTreeSet<char>,
     res_name: String,
 ) -> Result<EmbeddedFont, PdfError> {
-    if let Some(bytes) = slot_font_bytes(slot)
-        && let Some(embedded) =
-            try_embed_subset_type0(ldoc, slot, bytes.as_slice(), chars, &res_name)
+    if let Some((bytes, face_index)) = slot_font_face(slot)
+        && let Some(prep) = build_font_subset(&SubsetBuildSpec {
+            raw_font: bytes.as_slice(),
+            face_index,
+            res_name: &res_name,
+            family: slot.family,
+            bold: slot.bold,
+            italic: slot.italic,
+            cjk: slot.cjk_fallback,
+            chars,
+        })
     {
-        return Ok(embedded);
+        return Ok(emit_subset_to_lopdf(ldoc, prep, res_name));
     }
-    let has_non_winansi = chars.iter().any(|&c| unicode_to_winansi(c).is_none());
-    if has_non_winansi {
-        // Retry with CJK/Latin fallback font before failing.
+    if chars.iter().any(|&c| unicode_to_winansi(c).is_none()) {
         for fallback_role in [
+            FontRole::CjkSerifRegular,
             FontRole::CjkRegular,
             FontRole::CjkBold,
             FontRole::LatinRegular,
         ] {
-            if let Some(bytes) = shared_font_ref(fallback_role)
-                && let Some(embedded) =
-                    try_embed_subset_type0(ldoc, slot, bytes.as_slice(), chars, &res_name)
+            if let Some((bytes, face_index)) = shared_font_face(fallback_role)
+                && let Some(prep) = build_font_subset(&SubsetBuildSpec {
+                    raw_font: bytes.as_slice(),
+                    face_index,
+                    res_name: &res_name,
+                    family: slot.family,
+                    bold: slot.bold,
+                    italic: slot.italic,
+                    cjk: true,
+                    chars,
+                })
             {
-                return Ok(embedded);
+                return Ok(emit_subset_to_lopdf(ldoc, prep, res_name));
             }
         }
         return Err(PdfError::Unsupported(
@@ -275,13 +329,19 @@ fn embed_slot(
 }
 
 fn embed_standard14(ldoc: &mut LopdfDoc, slot: FontSlot, res_name: String) -> EmbeddedFont {
-    let base = match (slot.family, slot.bold) {
-        (TextFontFamily::Sans, true) => "Helvetica-Bold",
-        (TextFontFamily::Sans, false) => "Helvetica",
-        (TextFontFamily::Serif, true) => "Times-Bold",
-        (TextFontFamily::Serif, false) => "Times-Roman",
-        (TextFontFamily::Mono, true) => "Courier-Bold",
-        (TextFontFamily::Mono, false) => "Courier",
+    let base = match (slot.family, slot.bold, slot.italic) {
+        (TextFontFamily::Sans, true, true) => "Helvetica-BoldOblique",
+        (TextFontFamily::Sans, true, false) => "Helvetica-Bold",
+        (TextFontFamily::Sans, false, true) => "Helvetica-Oblique",
+        (TextFontFamily::Sans, false, false) => "Helvetica",
+        (TextFontFamily::Serif, true, true) => "Times-BoldItalic",
+        (TextFontFamily::Serif, true, false) => "Times-Bold",
+        (TextFontFamily::Serif, false, true) => "Times-Italic",
+        (TextFontFamily::Serif, false, false) => "Times-Roman",
+        (TextFontFamily::Mono, true, true) => "Courier-BoldOblique",
+        (TextFontFamily::Mono, true, false) => "Courier-Bold",
+        (TextFontFamily::Mono, false, true) => "Courier-Oblique",
+        (TextFontFamily::Mono, false, false) => "Courier",
     };
     let obj_id = ldoc.add_object(dictionary! {
         "Type" => "Font",
@@ -289,95 +349,57 @@ fn embed_standard14(ldoc: &mut LopdfDoc, slot: FontSlot, res_name: String) -> Em
         "BaseFont" => base,
         "Encoding" => "WinAnsiEncoding",
     });
-    EmbeddedFont::Standard14 { obj_id, res_name }
+    EmbeddedFont::Standard14 {
+        obj_id,
+        res_name,
+        face_is_italic: slot.italic,
+    }
 }
 
-fn try_embed_subset_type0(
+fn emit_subset_to_lopdf(
     ldoc: &mut LopdfDoc,
-    slot: FontSlot,
-    raw_font: &[u8],
-    chars: &BTreeSet<char>,
-    res_name: &str,
-) -> Option<EmbeddedFont> {
-    let face = Face::parse(raw_font, 0).ok()?;
-    let is_truetype = face.raw_face().table(Tag::from_bytes(b"glyf")).is_some();
-    let is_cff = !is_truetype && face.raw_face().table(Tag::from_bytes(b"CFF ")).is_some();
-    if !is_truetype && !is_cff {
-        return None;
-    }
-
-    let upem = f64::from(face.units_per_em().max(1));
-    let scale = 1000.0 / upem;
-
-    let mut remapper = GlyphRemapper::new();
-    let mut char_to_gid: BTreeMap<char, u16> = BTreeMap::new();
-    let mut new_gid_to_char: BTreeMap<u16, char> = BTreeMap::new();
-    let mut new_gid_to_width: BTreeMap<u16, i64> = BTreeMap::new();
-
-    let notdef_w = face
-        .glyph_hor_advance(ttf_parser::GlyphId(0))
-        .map_or(500, |a| (f64::from(a) * scale).round() as i64);
-    new_gid_to_width.insert(0, notdef_w);
-
-    for &ch in chars {
-        if let Some(orig_gid) = face.glyph_index(ch) {
-            let new_gid = remapper.remap(orig_gid.0);
-            char_to_gid.insert(ch, new_gid);
-            new_gid_to_char.entry(new_gid).or_insert(ch);
-            let adv = face
-                .glyph_hor_advance(orig_gid)
-                .map_or(500, |a| (f64::from(a) * scale).round() as i64);
-            new_gid_to_width.insert(new_gid, adv);
-        }
-    }
-
-    let subset_sfnt = subset(raw_font, 0, &remapper).ok()?;
-    let (font_file_key, font_file_id, cid_subtype) = if is_truetype {
-        let len1 = subset_sfnt.len() as i64;
-        let mut s = Stream::new(dictionary! { "Length1" => len1 }, subset_sfnt);
+    prep: PreparedFontSubset,
+    res_name: String,
+) -> EmbeddedFont {
+    let (font_file_key, font_file_id, cid_subtype) = if prep.is_truetype {
+        let len1 = prep.font_stream_bytes.len() as i64;
+        let mut s = Stream::new(dictionary! { "Length1" => len1 }, prep.font_stream_bytes);
         let _ = s.compress();
         ("FontFile2", ldoc.add_object(s), "CIDFontType2")
     } else {
-        let sub_raw = RawFace::parse(&subset_sfnt, 0).ok()?;
-        let cff_bytes = sub_raw.table(Tag::from_bytes(b"CFF "))?.to_vec();
-        let mut s = Stream::new(dictionary! { "Subtype" => "CIDFontType0C" }, cff_bytes);
+        let mut s = Stream::new(
+            dictionary! { "Subtype" => "CIDFontType0C" },
+            prep.font_stream_bytes,
+        );
         let _ = s.compress();
         ("FontFile3", ldoc.add_object(s), "CIDFontType0")
     };
 
-    let tag = compute_subset_tag(res_name, chars);
-    let ps_name = format!("{tag}+{res_name}");
-    let bbox = face.global_bounding_box();
-    let ascent = (f64::from(face.ascender()) * scale).round() as i64;
-    let descent = (f64::from(face.descender()) * scale).round() as i64;
-    let cap_h = face
-        .capital_height()
-        .map_or(ascent, |h| (f64::from(h) * scale).round() as i64);
-
     let mut descriptor = dictionary! {
         "Type" => "FontDescriptor",
-        "FontName" => ps_name.as_str(),
-        "Flags" => 4_i64,
+        "FontName" => prep.ps_name.as_str(),
+        "Flags" => prep.flags,
         "FontBBox" => vec![
-            Object::Integer((f64::from(bbox.x_min) * scale).round() as i64),
-            Object::Integer((f64::from(bbox.y_min) * scale).round() as i64),
-            Object::Integer((f64::from(bbox.x_max) * scale).round() as i64),
-            Object::Integer((f64::from(bbox.y_max) * scale).round() as i64),
+            Object::Integer(prep.bbox[0]),
+            Object::Integer(prep.bbox[1]),
+            Object::Integer(prep.bbox[2]),
+            Object::Integer(prep.bbox[3]),
         ],
-        "ItalicAngle" => 0_i64,
-        "Ascent" => ascent,
-        "Descent" => descent,
-        "CapHeight" => cap_h,
-        "StemV" => if slot.bold { 120_i64 } else { 80_i64 },
+        "ItalicAngle" => prep.italic_angle,
+        "FontWeight" => prep.font_weight,
+        "Ascent" => prep.ascent,
+        "Descent" => prep.descent,
+        "CapHeight" => prep.cap_height,
+        "StemV" => prep.stem_v,
     };
     descriptor.set(font_file_key, Object::Reference(font_file_id));
     let desc_id = ldoc.add_object(descriptor);
 
-    let widths_array = build_cid_widths_array(&new_gid_to_width);
+    let widths_array = build_cid_widths_array(&prep.gid_widths);
     let mut cid_font = dictionary! {
         "Type" => "Font",
         "Subtype" => cid_subtype,
-        "BaseFont" => ps_name.as_str(),
+        "BaseFont" => prep.ps_name.as_str(),
         "CIDSystemInfo" => dictionary! {
             "Registry" => Object::String(b"Adobe".to_vec(), StringFormat::Literal),
             "Ordering" => Object::String(b"Identity".to_vec(), StringFormat::Literal),
@@ -387,28 +409,28 @@ fn try_embed_subset_type0(
         "DW" => 1000_i64,
         "W" => Object::Array(widths_array),
     };
-    if is_truetype {
+    if prep.is_truetype {
         cid_font.set("CIDToGIDMap", Object::Name(b"Identity".to_vec()));
     }
     let cid_id = ldoc.add_object(cid_font);
 
-    let tounicode_bytes = build_tounicode_cmap(&new_gid_to_char);
-    let mut tounicode_stream = Stream::new(dictionary! {}, tounicode_bytes);
+    let mut tounicode_stream = Stream::new(dictionary! {}, prep.tounicode_cmap);
     let _ = tounicode_stream.compress();
     let tounicode_id = ldoc.add_object(tounicode_stream);
 
     let type0_id = ldoc.add_object(dictionary! {
         "Type" => "Font",
         "Subtype" => "Type0",
-        "BaseFont" => ps_name.as_str(),
+        "BaseFont" => prep.ps_name.as_str(),
         "Encoding" => "Identity-H",
         "DescendantFonts" => vec![Object::Reference(cid_id)],
         "ToUnicode" => tounicode_id,
     });
 
-    Some(EmbeddedFont::SubsetType0 {
+    EmbeddedFont::SubsetType0 {
         obj_id: type0_id,
-        res_name: res_name.to_owned(),
-        char_to_gid,
-    })
+        res_name,
+        char_to_gid: prep.char_to_gid,
+        face_is_italic: prep.face_is_italic,
+    }
 }

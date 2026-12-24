@@ -2,7 +2,7 @@
 //! M1 & M2 commands (`info`, `text`, `search`, `render`, `merge`, `split`,
 //! `organize`, `annotate`, `redact`, `forms`, `fill-form`).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-
+#![allow(clippy::too_many_lines)]
 use lopdf::{Document as LopdfDoc, Object, Stream, StringFormat, dictionary};
 use std::process::Command;
 use tempfile::tempdir;

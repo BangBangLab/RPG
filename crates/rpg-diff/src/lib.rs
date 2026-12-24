@@ -37,6 +37,7 @@ use rpg_text::extract_page_text;
 use std::path::{Path, PathBuf};
 
 /// Compare two opened PDF documents (`doc_a` as baseline, `doc_b` as target revision).
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub fn compare_pdfs(
     doc_a: &PdfDocument,
     doc_b: &PdfDocument,

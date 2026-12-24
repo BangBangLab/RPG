@@ -1,8 +1,8 @@
-//! Pure domain models for Acrobat-style direct in-place PDF text & image editing.
+//! Pure domain models for Acrobat-grade direct in-place PDF text & image editing.
 //!
-//! Editing operates on logical text blocks and image placements in display page
-//! space ([`PageRect`]); `rpg-pdf::content_edit` translates them cleanly to PDF
-//! content streams, subsetted Unicode Type0 fonts, and image XObjects on save.
+//! Editing operates on logical rich-text paragraph blocks (preserving per-run font
+//! family, weight, italic, underline, size, RGB color, tracking, and baseline shift)
+//! and image placements in display page space ([`PageRect`]).
 
 use crate::annot::AnnotColor;
 use crate::coords::PageRect;
@@ -22,9 +22,9 @@ pub enum TextFontFamily {
     /// Clean sans-serif typeface (default for UI and modern PDFs).
     #[default]
     Sans,
-    /// Traditional serif typeface.
+    /// Traditional serif typeface (Times, Songti, Noto Serif CJK).
     Serif,
-    /// Fixed-pitch monospace typeface.
+    /// Fixed-pitch monospace typeface (Courier, DejaVu Sans Mono).
     Mono,
 }
 
@@ -51,7 +51,7 @@ impl TextFontFamily {
     }
 }
 
-/// Horizontal text alignment inside an [`EditableTextBlock`] bounding box.
+/// Horizontal paragraph alignment inside an [`EditableTextBlock`] bounding box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum TextAlign {
     /// Flush left.
@@ -61,33 +61,36 @@ pub enum TextAlign {
     Center,
     /// Flush right.
     Right,
+    /// Justified across box width on non-final soft-wrapped lines.
+    Justify,
 }
 
 impl TextAlign {
-    /// Parse a CLI alignment token (`left`, `center`, `right`).
+    /// Parse a CLI alignment token (`left`, `center`, `right`, `justify`).
     #[must_use]
     pub fn parse_label(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "left" | "l" => Some(Self::Left),
             "center" | "centre" | "c" => Some(Self::Center),
             "right" | "r" => Some(Self::Right),
+            "justify" | "justified" | "j" => Some(Self::Justify),
             _ => None,
         }
     }
 }
 
-/// Typography styling attached to an [`EditableTextBlock`].
+/// Paragraph-level dominant typography styling attached to an [`EditableTextBlock`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TextBlockStyle {
-    /// Logical typeface family.
+    /// Dominant logical typeface family.
     pub family: TextFontFamily,
-    /// Font size in PDF points (`6.0..=144.0`).
+    /// Dominant font size in PDF points (`6.0..=144.0`).
     pub font_size_pt: f32,
-    /// Bold weight flag.
+    /// Dominant bold weight flag.
     pub bold: bool,
-    /// Italic / oblique posture flag.
+    /// Dominant italic / oblique posture flag.
     pub italic: bool,
-    /// Foreground text color.
+    /// Dominant foreground text color.
     pub color: AnnotColor,
     /// Horizontal paragraph alignment.
     pub align: TextAlign,
@@ -109,7 +112,127 @@ impl Default for TextBlockStyle {
     }
 }
 
-/// Editable native or newly added text block on a PDF page.
+/// Inline typography style attached to one contiguous [`RichTextRun`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunStyle {
+    /// Original PDF `/Resources /Font` resource key (e.g. `Some("F1")`) for Tier-1 reuse.
+    #[serde(default)]
+    pub source_font_key: Option<String>,
+    /// Original PDF `/BaseFont` name (e.g. `"TimesNewRomanPS-BoldMT"`).
+    #[serde(default)]
+    pub source_base_font: Option<String>,
+    /// Logical typeface family (`Sans` / `Serif` / `Mono`).
+    pub family: TextFontFamily,
+    /// CSS-like weight (`100..=900`; `>= 600` counts as bold).
+    pub weight: u16,
+    /// Italic / oblique posture flag.
+    pub italic: bool,
+    /// Underline decoration flag.
+    #[serde(default)]
+    pub underline: bool,
+    /// Font size in PDF points (`6.0..=144.0`).
+    pub font_size_pt: f32,
+    /// Foreground sRGB text color.
+    pub color: AnnotColor,
+    /// Extra character tracking (`Tc`) in PDF points.
+    #[serde(default)]
+    pub char_spacing_pt: f32,
+    /// Vertical baseline shift (`Ts`) in PDF points (superscript / subscript).
+    #[serde(default)]
+    pub baseline_shift_pt: f32,
+}
+
+impl Default for RunStyle {
+    fn default() -> Self {
+        Self::from_block_style(TextBlockStyle::default())
+    }
+}
+
+impl RunStyle {
+    /// Construct a [`RunStyle`] from paragraph-level [`TextBlockStyle`].
+    #[must_use]
+    pub const fn from_block_style(s: TextBlockStyle) -> Self {
+        Self {
+            source_font_key: None,
+            source_base_font: None,
+            family: s.family,
+            weight: if s.bold { 700 } else { 400 },
+            italic: s.italic,
+            underline: false,
+            font_size_pt: s.font_size_pt,
+            color: s.color,
+            char_spacing_pt: 0.0,
+            baseline_shift_pt: 0.0,
+        }
+    }
+
+    /// Returns `true` when this run's weight is bold (`>= 600`).
+    #[must_use]
+    pub const fn is_bold(&self) -> bool {
+        self.weight >= 600
+    }
+
+    /// Toggle or set bold weight (`700` vs `400`), clearing source font reuse key when changed.
+    pub fn set_bold(&mut self, bold: bool) {
+        if self.is_bold() != bold {
+            self.weight = if bold { 700 } else { 400 };
+            self.source_font_key = None;
+        }
+    }
+
+    /// Set italic posture, clearing source font reuse key when changed.
+    pub fn set_italic(&mut self, italic: bool) {
+        if self.italic != italic {
+            self.italic = italic;
+            self.source_font_key = None;
+        }
+    }
+
+    /// Set font family, clearing source font reuse key when changed.
+    pub fn set_family(&mut self, family: TextFontFamily) {
+        if self.family != family {
+            self.family = family;
+            self.source_font_key = None;
+            self.source_base_font = None;
+        }
+    }
+
+    /// Returns `true` when two runs share identical visual and PDF-font formatting.
+    #[must_use]
+    pub fn same_visual_style(&self, other: &Self) -> bool {
+        self.source_font_key == other.source_font_key
+            && self.family == other.family
+            && self.weight == other.weight
+            && self.italic == other.italic
+            && self.underline == other.underline
+            && (self.font_size_pt - other.font_size_pt).abs() <= 0.15
+            && self.color == other.color
+            && (self.char_spacing_pt - other.char_spacing_pt).abs() <= 0.05
+            && (self.baseline_shift_pt - other.baseline_shift_pt).abs() <= 0.05
+    }
+}
+
+/// Contiguous UTF-8 text segment carrying a single [`RunStyle`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RichTextRun {
+    /// UTF-8 text content of this run (may contain `\n` hard breaks).
+    pub text: String,
+    /// Inline typography style for this run.
+    pub style: RunStyle,
+}
+
+impl RichTextRun {
+    /// Construct a new styled text run.
+    #[must_use]
+    pub fn new(text: impl Into<String>, style: RunStyle) -> Self {
+        Self {
+            text: text.into(),
+            style,
+        }
+    }
+}
+
+/// Editable native or newly added rich-text paragraph block on a PDF page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EditableTextBlock {
     /// Session-unique stable identifier.
@@ -120,15 +243,65 @@ pub struct EditableTextBlock {
     pub rect: PageRect,
     /// Original bounding rectangle in the source PDF (`None` for newly added blocks).
     pub orig_rect: Option<PageRect>,
-    /// Current UTF-8 text content (may contain `\n` paragraph breaks and CJK/Unicode).
+    /// Plain UTF-8 text mirror synchronized with `runs` (authoritative when `runs` is empty).
     pub text: String,
-    /// Typography styling.
+    /// Dominant paragraph-level typography styling (plus `align` & `line_height_ratio`).
     pub style: TextBlockStyle,
-    /// Whether this block was deleted by the user (strips `orig_rect` on save without redraw).
+    /// Inline rich-text runs preserving mixed bold/italic/font/color/size inside one paragraph.
+    #[serde(default)]
+    pub runs: Vec<RichTextRun>,
+    /// Exact display-space Y coordinate of the first line's baseline (`None` for new blocks).
+    #[serde(default)]
+    pub first_baseline_y: Option<f32>,
+    /// Detected paragraph first-line indent in PDF points (`>= 0.0`).
+    #[serde(default)]
+    pub first_line_indent_pt: f32,
+    /// Per-line tight stripping rectangles from the original PDF (avoids collateral neighbor loss).
+    #[serde(default)]
+    pub orig_line_rects: Vec<PageRect>,
+    /// Whether non-text vector paths/small icons overlap this paragraph's interior.
+    #[serde(default)]
+    pub has_embedded_non_text: bool,
+    /// Whether this block was deleted by the user (strips `orig_rect`/`orig_line_rects` on save).
     pub deleted: bool,
 }
 
 impl EditableTextBlock {
+    /// Construct a clean single-style text block (used for new boxes, CLI, and tests).
+    #[must_use]
+    pub fn new_plain(
+        id: ContentEditId,
+        page: PageIndex,
+        rect: PageRect,
+        orig_rect: Option<PageRect>,
+        text: impl Into<String>,
+        style: TextBlockStyle,
+    ) -> Self {
+        let text = text.into();
+        let runs = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![RichTextRun::new(
+                text.clone(),
+                RunStyle::from_block_style(style),
+            )]
+        };
+        Self {
+            id,
+            page,
+            rect,
+            orig_rect,
+            text,
+            style,
+            runs,
+            first_baseline_y: None,
+            first_line_indent_pt: 0.0,
+            orig_line_rects: orig_rect.into_iter().collect(),
+            has_embedded_non_text: false,
+            deleted: false,
+        }
+    }
+
     /// Returns `true` when this block was created fresh rather than extracted from source PDF.
     #[must_use]
     pub const fn is_new(&self) -> bool {

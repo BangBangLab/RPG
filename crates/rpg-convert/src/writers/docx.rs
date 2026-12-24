@@ -258,6 +258,7 @@ fn build_content_types(media: &[MediaPart]) -> String {
     out
 }
 
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 fn write_block(
     out: &mut String,
     block: &IrBlock,

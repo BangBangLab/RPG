@@ -88,6 +88,7 @@ pub fn render_markdown_string(ir: &DocumentIr, asset_rel_paths: &[String]) -> St
     out
 }
 
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 fn write_block(out: &mut String, block: &IrBlock, assets: &[String], indent: usize) {
     let pad = " ".repeat(indent);
     match block {

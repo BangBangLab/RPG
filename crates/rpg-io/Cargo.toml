@@ -21,6 +21,8 @@ expect_used = "deny"
 dbg_macro = "deny"
 todo = "warn"
 large_futures = "warn"
+too_many_lines = "warn"
+cognitive_complexity = "warn"
 
 [dependencies]
 lru.workspace = true
@@ -29,3 +31,4 @@ rpg-model.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+ttf-parser.workspace = true

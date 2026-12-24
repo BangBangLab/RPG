@@ -18,105 +18,69 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-pub(crate) fn cmd_bench(args: &[String]) -> Result<()> {
-    let mut pages: usize = 2000;
-    let mut target_mib: usize = 128;
-    let mut ocr_pages: usize = 2;
-    let mut policy = OpenPolicy::Auto;
+struct BenchOpts {
+    pages: usize,
+    target_mib: usize,
+    ocr_pages: usize,
+    policy: OpenPolicy,
+}
 
+fn parse_bench_opts(args: &[String]) -> Result<BenchOpts> {
+    let mut opts = BenchOpts {
+        pages: 2000,
+        target_mib: 128,
+        ocr_pages: 2,
+        policy: OpenPolicy::Auto,
+    };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--pages" => {
                 i += 1;
-                pages = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(2000);
+                opts.pages = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(2000);
             }
             "--target-mib" => {
                 i += 1;
-                target_mib = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(128);
+                opts.target_mib = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(128);
             }
             "--ocr-pages" => {
                 i += 1;
-                ocr_pages = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(2);
+                opts.ocr_pages = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(2);
             }
-            "--safe-io" => policy = OpenPolicy::SafePaged,
+            "--safe-io" => opts.policy = OpenPolicy::SafePaged,
             other => bail!("unknown bench option `{other}`"),
         }
         i += 1;
     }
+    Ok(opts)
+}
 
+pub(crate) fn cmd_bench(args: &[String]) -> Result<()> {
+    let opts = parse_bench_opts(args)?;
     let tmp = tempfile::tempdir()?;
     let pdf_path = tmp.path().join("synthetic-huge.pdf");
     let t_gen = Instant::now();
-    generate_synthetic_pdf(&pdf_path, pages.max(10), target_mib)?;
+    generate_synthetic_pdf(&pdf_path, opts.pages.max(10), opts.target_mib)?;
     let actual_size = std::fs::metadata(&pdf_path)?.len();
     println!(
         "Generated synthetic PDF: {} pages, {:.2} MiB in {:.2} ms",
-        pages,
+        opts.pages,
         actual_size as f64 / (1024.0 * 1024.0),
         t_gen.elapsed().as_secs_f64() * 1000.0
     );
 
     let limits = ResourceLimits::default();
     let t_open = Instant::now();
-    let doc = Arc::new(PdfDocument::open(&pdf_path, "", policy, &limits)?);
+    let doc = Arc::new(PdfDocument::open(&pdf_path, "", opts.policy, &limits)?);
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
 
     let t_first = Instant::now();
     let _first = rasterize_page(&doc, PageIndex(0), 1.5, RenderTheme::Normal, true, &limits)?;
     let first_ms = t_first.elapsed().as_secs_f64() * 1000.0;
 
-    // 50 deterministic pseudo-random page jumps across the document.
-    let mut jump_samples = Vec::with_capacity(50);
-    let mut seed: u64 = 0x5EED_CAFE_1234_5678;
-    for _ in 0..50 {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-        let p = ((seed >> 33) as usize) % doc.page_count();
-        let t = Instant::now();
-        let _ = rasterize_page(
-            &doc,
-            PageIndex(p as u32),
-            1.25,
-            RenderTheme::Normal,
-            true,
-            &limits,
-        )?;
-        jump_samples.push(t.elapsed().as_secs_f64() * 1000.0);
-    }
+    let jump_samples = bench_random_jumps(&doc, &limits)?;
+    let tile_samples = bench_zoomed_tiles(&doc, &limits)?;
 
-    // 400% zoom 512x512 viewport tile benchmark.
-    let metrics0 = doc.page_metrics(PageIndex(0))?;
-    let zoom_scale = 4.0f32;
-    let grid = TileGrid::for_page(
-        metrics0.width_pt,
-        metrics0.height_pt,
-        zoom_scale,
-        DEFAULT_TILE_SIZE,
-    );
-    let vis = grid.visible_tiles(PixelRect {
-        x: 200,
-        y: 200,
-        width: 1024,
-        height: 768,
-    });
-    let mut tile_samples = Vec::with_capacity(vis.len());
-    for (tx, ty, rect) in vis {
-        let key = TileKey {
-            doc_id: doc.doc_id(),
-            revision: DocRevision(0),
-            page: PageIndex(0),
-            scale_milli: TileKey::quantize_scale(zoom_scale),
-            tile_x: tx,
-            tile_y: ty,
-            tile_size: grid.tile_size,
-            theme: RenderTheme::Normal,
-        };
-        let t = Instant::now();
-        let _ = rasterize_tile(&doc, key, rect, true, &limits)?;
-        tile_samples.push(t.elapsed().as_secs_f64() * 1000.0);
-    }
-
-    // Per-page text extraction + search on a targeted marker placed on the last page.
     let t_txt = Instant::now();
     let last_idx = PageIndex((doc.page_count() - 1) as u32);
     let last_layer = extract_page_text(&doc, last_idx)?;
@@ -156,51 +120,117 @@ pub(crate) fn cmd_bench(args: &[String]) -> Result<()> {
         search_res.hits.len()
     );
 
-    if ocr_pages > 0 {
-        let locator = ResourceLocator::new();
-        match OcrEngine::load(OcrConfig::default(), &locator) {
-            Ok(engine) => {
-                let engine = Arc::new(engine);
-                let targets: Vec<PageIndex> = (0..ocr_pages.min(doc.page_count()))
-                    .map(|i| PageIndex(i as u32))
-                    .collect();
-                let t_ocr = Instant::now();
-                let results = recognize_pages_pipelined(
-                    engine,
-                    Arc::clone(&doc),
-                    &targets,
-                    limits,
-                    &JobToken::new(),
-                    |_| {},
-                )?;
-                let ocr_ms = t_ocr.elapsed().as_secs_f64() * 1000.0;
-                let out_pdf = tmp.path().join("searchable-out.pdf");
-                let t_inc = Instant::now();
-                bake_ocr_layers(&doc, &results, &out_pdf, None)?;
-                let inc_ms = t_inc.elapsed().as_secs_f64() * 1000.0;
-                let delta_bytes = std::fs::metadata(&out_pdf)?
-                    .len()
-                    .saturating_sub(actual_size);
-                println!(
-                    "Offline OCR ({}p):       {ocr_ms:.2} ms ({:.2} ms/page)",
-                    results.len(),
-                    ocr_ms / results.len().max(1) as f64
-                );
-                println!(
-                    "O(1) Incremental Save:   {inc_ms:.2} ms (+{delta_bytes} bytes delta over {:.1} MiB base)",
-                    actual_size as f64 / (1024.0 * 1024.0)
-                );
-            }
-            Err(err) => {
-                println!("Offline OCR Benchmark:   skipped ({err})");
-            }
-        }
+    if opts.ocr_pages > 0 {
+        bench_ocr(&doc, opts.ocr_pages, actual_size, tmp.path(), limits)?;
     }
 
     if let Some((rss_mib, hwm_mib)) = read_linux_rss_mib() {
         println!("Process Memory (Linux):  VmRSS={rss_mib:.1} MiB, Peak VmHWM={hwm_mib:.1} MiB");
     }
 
+    Ok(())
+}
+
+fn bench_random_jumps(doc: &PdfDocument, limits: &ResourceLimits) -> Result<Vec<f64>> {
+    let mut jump_samples = Vec::with_capacity(50);
+    let mut seed: u64 = 0x5EED_CAFE_1234_5678;
+    for _ in 0..50 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let p = ((seed >> 33) as usize) % doc.page_count();
+        let t = Instant::now();
+        let _ = rasterize_page(
+            doc,
+            PageIndex(p as u32),
+            1.25,
+            RenderTheme::Normal,
+            true,
+            limits,
+        )?;
+        jump_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    Ok(jump_samples)
+}
+
+fn bench_zoomed_tiles(doc: &PdfDocument, limits: &ResourceLimits) -> Result<Vec<f64>> {
+    let metrics0 = doc.page_metrics(PageIndex(0))?;
+    let zoom_scale = 4.0f32;
+    let grid = TileGrid::for_page(
+        metrics0.width_pt,
+        metrics0.height_pt,
+        zoom_scale,
+        DEFAULT_TILE_SIZE,
+    );
+    let vis = grid.visible_tiles(PixelRect {
+        x: 200,
+        y: 200,
+        width: 1024,
+        height: 768,
+    });
+    let mut tile_samples = Vec::with_capacity(vis.len());
+    for (tx, ty, rect) in vis {
+        let key = TileKey {
+            doc_id: doc.doc_id(),
+            revision: DocRevision(0),
+            page: PageIndex(0),
+            scale_milli: TileKey::quantize_scale(zoom_scale),
+            tile_x: tx,
+            tile_y: ty,
+            tile_size: grid.tile_size,
+            theme: RenderTheme::Normal,
+            include_annotations: true,
+        };
+        let t = Instant::now();
+        let _ = rasterize_tile(doc, key, rect, limits)?;
+        tile_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    Ok(tile_samples)
+}
+
+fn bench_ocr(
+    doc: &Arc<PdfDocument>,
+    ocr_pages: usize,
+    actual_size: u64,
+    tmp_dir: &Path,
+    limits: ResourceLimits,
+) -> Result<()> {
+    let locator = ResourceLocator::new();
+    match OcrEngine::load(OcrConfig::default(), &locator) {
+        Ok(engine) => {
+            let engine = Arc::new(engine);
+            let targets: Vec<PageIndex> = (0..ocr_pages.min(doc.page_count()))
+                .map(|i| PageIndex(i as u32))
+                .collect();
+            let t_ocr = Instant::now();
+            let results = recognize_pages_pipelined(
+                engine,
+                Arc::clone(doc),
+                &targets,
+                limits,
+                &JobToken::new(),
+                |_| {},
+            )?;
+            let ocr_ms = t_ocr.elapsed().as_secs_f64() * 1000.0;
+            let out_pdf = tmp_dir.join("searchable-out.pdf");
+            let t_inc = Instant::now();
+            bake_ocr_layers(doc, &results, &out_pdf, None)?;
+            let inc_ms = t_inc.elapsed().as_secs_f64() * 1000.0;
+            let delta_bytes = std::fs::metadata(&out_pdf)?
+                .len()
+                .saturating_sub(actual_size);
+            println!(
+                "Offline OCR ({}p):       {ocr_ms:.2} ms ({:.2} ms/page)",
+                results.len(),
+                ocr_ms / results.len().max(1) as f64
+            );
+            println!(
+                "O(1) Incremental Save:   {inc_ms:.2} ms (+{delta_bytes} bytes delta over {:.1} MiB base)",
+                actual_size as f64 / (1024.0 * 1024.0)
+            );
+        }
+        Err(err) => {
+            println!("Offline OCR Benchmark:   skipped ({err})");
+        }
+    }
     Ok(())
 }
 

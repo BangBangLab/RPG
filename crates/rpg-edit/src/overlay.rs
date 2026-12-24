@@ -10,7 +10,7 @@ use rpg_model::{
     FormFieldKind, FormWidget, OcrPageResult, PageIndex, PagePlan, PageRect, PlanSaveKind,
 };
 use rpg_pdf::PdfDocument;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Immutable original widget identity captured at document open so radio siblings,
 /// renamed fields, and single-option deletions match 1-to-1 across object renumbering.
@@ -79,13 +79,21 @@ pub struct DocumentOverlay {
     next_annot_id: u64,
     next_form_draft_id: u64,
     next_content_edit_id: u64,
+    next_annot_load_page: usize,
     loaded_annot_pages: BTreeSet<PageIndex>,
     pub(crate) inspected_edit_pages: BTreeSet<PageIndex>,
+    pub(crate) clean_inspected_order: VecDeque<PageIndex>,
+    pub(crate) page_text_index: BTreeMap<PageIndex, BTreeSet<ContentEditId>>,
+    pub(crate) page_image_index: BTreeMap<PageIndex, BTreeSet<ContentEditId>>,
     pub(crate) ocr_pages: BTreeMap<PageIndex, OcrPageResult>,
     pub(crate) annotations: BTreeMap<AnnotId, Annotation>,
+    pub(crate) page_annot_index: BTreeMap<PageIndex, BTreeSet<AnnotId>>,
+    pub(crate) dirty_native_annot_pages: BTreeMap<PageIndex, BTreeSet<AnnotId>>,
     pub(crate) modified_annot_ids: BTreeSet<AnnotId>,
     pub(crate) deleted_pdf_annots: BTreeSet<(PageIndex, u32)>,
     pub(crate) form_widgets: BTreeMap<u64, FormWidget>,
+    pub(crate) page_form_index: BTreeMap<PageIndex, BTreeSet<u64>>,
+    pub(crate) dirty_native_form_pages: BTreeMap<PageIndex, BTreeSet<u64>>,
     pub(crate) orig_widget_keys: BTreeMap<u64, OrigWidgetKey>,
     pub(crate) dirty_form_widgets: BTreeSet<u64>,
     pub(crate) deleted_form_widgets: BTreeSet<(PageIndex, u32)>,
@@ -109,22 +117,31 @@ impl DocumentOverlay {
         }
     }
 
-    /// Initialize overlay with identity page plan and O(1) AcroForm check.
+    /// Initialize overlay with identity page plan and pre-extracted AcroForm widgets
+    /// (allowing background workers to avoid UI-thread full-document `/AcroForm` scans).
     #[must_use]
-    pub fn from_document(doc: &PdfDocument) -> Self {
+    pub fn from_document_with_forms(doc: &PdfDocument, widgets: Vec<FormWidget>) -> Self {
         let mut overlay = Self::new();
         overlay.page_plan = Some(PagePlan::identity(doc.page_count()));
-        for w in doc.form_widgets() {
+        for w in widgets {
             let key = w.session_key();
+            let page = w.page;
             overlay
                 .orig_widget_keys
                 .insert(key, OrigWidgetKey::from_widget(&w));
             overlay.form_widgets.insert(key, w);
+            overlay.page_form_index.entry(page).or_default().insert(key);
         }
         if doc.page_count() > 0 {
             overlay.ensure_page_annotations(doc, PageIndex(0));
         }
         overlay
+    }
+
+    /// Initialize overlay with identity page plan and AcroForm widget preload.
+    #[must_use]
+    pub fn from_document(doc: &PdfDocument) -> Self {
+        Self::from_document_with_forms(doc, doc.form_widgets())
     }
 
     /// Lazily load pre-existing PDF annotations for `page` once if not yet loaded.
@@ -139,9 +156,18 @@ impl DocumentOverlay {
                 {
                     continue;
                 }
-                self.annotations.entry(a.id).or_insert(a);
+                let id = a.id;
+                let apage = a.page;
+                self.annotations.entry(id).or_insert(a);
+                self.page_annot_index.entry(apage).or_default().insert(id);
             }
         }
+    }
+
+    /// Number of pages whose native annotations have been lazily loaded into the overlay.
+    #[must_use]
+    pub fn loaded_annot_page_count(&self) -> usize {
+        self.loaded_annot_pages.len()
     }
 
     /// Progressively load up to `max_pages` unvisited pages' existing annotations.
@@ -151,14 +177,12 @@ impl DocumentOverlay {
             return true;
         }
         let mut loaded_now = 0usize;
-        for idx in 0..total {
-            let p = PageIndex(idx as u32);
+        while self.next_annot_load_page < total && loaded_now < max_pages {
+            let p = PageIndex(self.next_annot_load_page as u32);
+            self.next_annot_load_page += 1;
             if !self.loaded_annot_pages.contains(&p) {
                 self.ensure_page_annotations(doc, p);
                 loaded_now += 1;
-                if loaded_now >= max_pages {
-                    break;
-                }
             }
         }
         self.loaded_annot_pages.len() >= total
@@ -179,9 +203,7 @@ impl DocumentOverlay {
     /// Clear pending redaction markers if no further edits occurred since `saved_rev`.
     pub fn clear_redactions_if_matching(&mut self, saved_rev: DocRevision) {
         if self.revision == saved_rev {
-            self.annotations.retain(|_, a| !a.is_redaction());
-            self.modified_annot_ids
-                .retain(|id| self.annotations.contains_key(id));
+            self.remove_all_redactions();
             self.recompute_dirty();
         }
     }
@@ -217,6 +239,28 @@ impl DocumentOverlay {
     #[must_use]
     pub const fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// Whether there are uncommitted changes OTHER than pending redaction markers,
+    /// so applying permanent redactions can commit those edits first instead of dropping them.
+    #[must_use]
+    pub fn has_non_redaction_edits(&self) -> bool {
+        let plan_dirty = self
+            .page_plan
+            .as_ref()
+            .is_some_and(|p| p.save_kind() != PlanSaveKind::Unchanged);
+        let non_redact_annot = self
+            .modified_annot_ids
+            .iter()
+            .any(|id| self.annotations.get(id).is_some_and(|a| !a.is_redaction()));
+        !self.ocr_pages.is_empty()
+            || non_redact_annot
+            || !self.deleted_pdf_annots.is_empty()
+            || !self.dirty_form_widgets.is_empty()
+            || !self.deleted_form_widgets.is_empty()
+            || !self.dirty_text_blocks.is_empty()
+            || !self.dirty_editable_images.is_empty()
+            || plan_dirty
     }
 
     /// Whether saving requires rewriting content streams or document structure (invalidating existing signatures).
@@ -257,160 +301,6 @@ impl DocumentOverlay {
             self.recompute_dirty();
         }
         prev
-    }
-
-    // ── Annotations ───────────────────────────────────────────────────────
-
-    /// All annotations currently live in the overlay.
-    pub fn annotations(&self) -> impl Iterator<Item = &Annotation> {
-        self.annotations.values()
-    }
-
-    /// Annotations belonging to a specific `page`.
-    pub fn page_annotations(&self, page: PageIndex) -> Vec<&Annotation> {
-        self.annotations
-            .values()
-            .filter(|a| a.page == page)
-            .collect()
-    }
-
-    /// Retrieve one annotation by ID.
-    #[must_use]
-    pub fn annotation(&self, id: AnnotId) -> Option<&Annotation> {
-        self.annotations.get(&id)
-    }
-
-    /// Whether `id` is currently marked as modified in this session.
-    #[must_use]
-    pub fn is_annot_modified(&self, id: AnnotId) -> bool {
-        self.modified_annot_ids.contains(&id)
-    }
-
-    /// Number of pending redaction markers awaiting irreversible apply.
-    #[must_use]
-    pub fn pending_redaction_count(&self) -> usize {
-        self.annotations
-            .values()
-            .filter(|a| a.is_redaction())
-            .count()
-    }
-
-    /// Insert or update an annotation, marking it dirty for persistence.
-    pub fn upsert_annotation(&mut self, annot: Annotation) -> Option<Annotation> {
-        let id = annot.id;
-        if let Some(obj_num) = annot.pdf_obj_num {
-            self.deleted_pdf_annots.remove(&(annot.page, obj_num));
-        }
-        let prev = self.annotations.insert(id, annot);
-        self.modified_annot_ids.insert(id);
-        self.bump_dirty();
-        prev
-    }
-
-    /// Restore an annotation during undo, accurately restoring its dirty status.
-    pub fn restore_annotation(&mut self, annot: Annotation, was_modified: bool) {
-        let id = annot.id;
-        if let Some(obj_num) = annot.pdf_obj_num {
-            self.deleted_pdf_annots.remove(&(annot.page, obj_num));
-        }
-        self.annotations.insert(id, annot);
-        if was_modified {
-            self.modified_annot_ids.insert(id);
-        } else {
-            self.modified_annot_ids.remove(&id);
-        }
-        self.recompute_dirty();
-    }
-
-    /// Delete an annotation by ID.
-    pub fn remove_annotation(&mut self, id: AnnotId) -> Option<Annotation> {
-        let removed = self.annotations.remove(&id)?;
-        self.modified_annot_ids.remove(&id);
-        if let Some(obj_num) = removed.pdf_obj_num {
-            self.deleted_pdf_annots.insert((removed.page, obj_num));
-        }
-        self.recompute_dirty();
-        Some(removed)
-    }
-
-    // ── AcroForms (Interactive Fill + Visual Form Designer) ──────────────
-
-    /// All interactive AcroForm widgets tracked in this document.
-    pub fn form_widgets(&self) -> impl Iterator<Item = &FormWidget> {
-        self.form_widgets.values()
-    }
-
-    /// Form widgets located on `page`.
-    pub fn page_form_widgets(&self, page: PageIndex) -> Vec<&FormWidget> {
-        self.form_widgets
-            .values()
-            .filter(|w| w.page == page)
-            .collect()
-    }
-
-    /// Retrieve a form widget by its session key (`widget.session_key()`).
-    #[must_use]
-    pub fn form_widget(&self, session_key: u64) -> Option<&FormWidget> {
-        self.form_widgets.get(&session_key)
-    }
-
-    /// Whether a form widget has uncommitted edits in this session.
-    #[must_use]
-    pub fn is_form_widget_dirty(&self, session_key: u64) -> bool {
-        self.dirty_form_widgets.contains(&session_key)
-    }
-
-    /// Insert or update a form widget (existing or newly designed) and mark dirty.
-    pub fn set_form_widget(&mut self, widget: FormWidget) -> Option<FormWidget> {
-        let key = widget.session_key();
-        if !widget.is_new() {
-            self.deleted_form_widgets
-                .remove(&(widget.page, widget.widget_obj_num));
-            if let Some(orig) = self.orig_widget_keys.get(&key) {
-                self.deleted_orig_widgets.remove(orig);
-            }
-        }
-        let prev = self.form_widgets.insert(key, widget);
-        self.dirty_form_widgets.insert(key);
-        self.bump_dirty();
-        prev
-    }
-
-    /// Restore a form widget during undo, preserving its original dirty status.
-    pub fn restore_form_widget(&mut self, widget: FormWidget, was_dirty: bool) {
-        let key = widget.session_key();
-        if !widget.is_new() {
-            self.deleted_form_widgets
-                .remove(&(widget.page, widget.widget_obj_num));
-            if let Some(orig) = self.orig_widget_keys.get(&key) {
-                self.deleted_orig_widgets.remove(orig);
-            }
-        }
-        self.form_widgets.insert(key, widget);
-        if was_dirty {
-            self.dirty_form_widgets.insert(key);
-        } else {
-            self.dirty_form_widgets.remove(&key);
-        }
-        self.recompute_dirty();
-    }
-
-    /// Delete an existing or newly designed form widget by session key.
-    pub fn remove_form_widget(&mut self, session_key: u64) -> Option<FormWidget> {
-        let removed = self.form_widgets.remove(&session_key)?;
-        self.dirty_form_widgets.remove(&session_key);
-        if !removed.is_new() {
-            self.deleted_form_widgets
-                .insert((removed.page, removed.widget_obj_num));
-            let orig = self
-                .orig_widget_keys
-                .get(&session_key)
-                .cloned()
-                .unwrap_or_else(|| OrigWidgetKey::from_widget(&removed));
-            self.deleted_orig_widgets.insert(orig);
-        }
-        self.recompute_dirty();
-        Some(removed)
     }
 
     // ── Page Plan ─────────────────────────────────────────────────────────

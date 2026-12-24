@@ -1,287 +1,60 @@
-//! Fuzzy searchable Command Palette (`Ctrl+Shift+P`) modal widget.
+//! Fuzzy searchable Command Palette (`Ctrl+Shift+P`) modal widget rendered inside a
+//! single `Order::Middle` `Area` (dimmed `palette.backdrop` scrim + centered card),
+//! immune to two-Area z-order inversion, with subsequence ranking, arrow auto-scroll,
+//! full-row clickable entries, and unified CJK IME composition guard.
 
-use crate::commands::{Cmd, WorkspaceMode};
+use super::palette_entries::{PALETTE_ENTRIES, PaletteEntry};
+use crate::app::is_ime_busy;
+use crate::commands::Cmd;
 use crate::i18n::Locale;
-use crate::theme::Palette;
-use eframe::egui::{self, Key, Modifiers};
+use crate::theme::{Palette, font, glyph, mono, short};
+use eframe::egui::{
+    self, Align, Align2, Area, CursorIcon, Frame, Id, Key, Margin, Modifiers, Order, Rect, Sense,
+    Stroke, UiBuilder, Vec2, pos2, vec2,
+};
+use egui_phosphor::regular as ph;
 
-/// Static catalog entry exposed in the Command Palette.
-pub(crate) struct PaletteEntry {
-    pub zh: &'static str,
-    pub en: &'static str,
-    pub shortcut: &'static str,
-    pub cmd: Cmd,
-}
-
-/// Return all searchable commands for the Command Palette.
+/// Compute a fuzzy subsequence match score (`None` if not all query chars appear in order).
 #[must_use]
-pub(crate) fn palette_entries() -> Vec<PaletteEntry> {
-    vec![
-        PaletteEntry {
-            zh: "打开 PDF 文件",
-            en: "Open PDF File",
-            shortcut: "Ctrl+O",
-            cmd: Cmd::OpenDialog,
-        },
-        PaletteEntry {
-            zh: "保存文档（智能增量 / 结构写盘）",
-            en: "Save Document (Incremental / Rewrite)",
-            shortcut: "Ctrl+S",
-            cmd: Cmd::SaveDocument,
-        },
-        PaletteEntry {
-            zh: "切换到阅读模式",
-            en: "Switch to Read Mode",
-            shortcut: "",
-            cmd: Cmd::SetWorkspaceMode(WorkspaceMode::Read),
-        },
-        PaletteEntry {
-            zh: "切换到编辑 PDF 模式（原地编辑文字与图像）",
-            en: "Switch to Edit PDF Mode (Direct Text & Image Editing)",
-            shortcut: "",
-            cmd: Cmd::SetWorkspaceMode(WorkspaceMode::Edit),
-        },
-        PaletteEntry {
-            zh: "编辑 PDF：添加原生文字块",
-            en: "Edit PDF: Add Native Text Block",
-            shortcut: "",
-            cmd: Cmd::SetEditTool(crate::commands::EditTool::AddText),
-        },
-        PaletteEntry {
-            zh: "编辑 PDF：插入图像...",
-            en: "Edit PDF: Insert Image...",
-            shortcut: "",
-            cmd: Cmd::InsertEditImageDialog,
-        },
-        PaletteEntry {
-            zh: "切换到批注与脱敏模式",
-            en: "Switch to Annotate & Redact Mode",
-            shortcut: "",
-            cmd: Cmd::SetWorkspaceMode(WorkspaceMode::Annotate),
-        },
-        PaletteEntry {
-            zh: "切换到页面组织器（插入/替换/合并/拆分/重排/旋转）",
-            en: "Switch to Page Organizer (Insert / Replace / Merge / Split)",
-            shortcut: "",
-            cmd: Cmd::SetWorkspaceMode(WorkspaceMode::Organize),
-        },
-        PaletteEntry {
-            zh: "从外部 PDF 插入页面到当前位置...",
-            en: "Insert Pages from External PDF...",
-            shortcut: "",
-            cmd: Cmd::OpenExternalInsertModal(false),
-        },
-        PaletteEntry {
-            zh: "用外部 PDF 页面替换当前选中页...",
-            en: "Replace Selected Pages from External PDF...",
-            shortcut: "",
-            cmd: Cmd::OpenExternalInsertModal(true),
-        },
-        PaletteEntry {
-            zh: "插入本地图片作为新页面...",
-            en: "Insert Local Images as New Pages...",
-            shortcut: "",
-            cmd: Cmd::InsertImagePagesDialog,
-        },
-        PaletteEntry {
-            zh: "切换到交互式表单：填写表单",
-            en: "Forms: Switch to Fill Form",
-            shortcut: "",
-            cmd: Cmd::SetFormMode(crate::commands::FormMode::Fill),
-        },
-        PaletteEntry {
-            zh: "切换到交互式表单：设计表单 (Prepare Form)",
-            en: "Forms: Switch to Prepare Form Designer",
-            shortcut: "",
-            cmd: Cmd::SetFormMode(crate::commands::FormMode::Design),
-        },
-        PaletteEntry {
-            zh: "切换到格式转换工作台（PDF 双向转换）",
-            en: "Switch to Convert Studio (Bidirectional Conversion)",
-            shortcut: "",
-            cmd: Cmd::SetWorkspaceMode(WorkspaceMode::Convert),
-        },
-        PaletteEntry {
-            zh: "切换到安全与签名工作台（加密 / 权限 / 数字签名 / 验签）",
-            en: "Switch to Security & Signatures Studio (Encrypt / Sign / Verify)",
-            shortcut: "",
-            cmd: Cmd::SetWorkspaceMode(WorkspaceMode::Security),
-        },
-        PaletteEntry {
-            zh: "切换到文档对比工作台（双文档并排与热力图 Diff）",
-            en: "Switch to Document Diff Studio (Side-by-Side & Visual Heatmap)",
-            shortcut: "",
-            cmd: Cmd::SetWorkspaceMode(WorkspaceMode::Diff),
-        },
-        PaletteEntry {
-            zh: "切换到批处理工作台（多步骤批量文档流水线）",
-            en: "Switch to Batch Processing Studio (Multi-Step Pipeline)",
-            shortcut: "",
-            cmd: Cmd::SetWorkspaceMode(WorkspaceMode::Batch),
-        },
-        PaletteEntry {
-            zh: "运行 ISO 19005 PDF/A 合规预检",
-            en: "Run ISO 19005 PDF/A Preflight Audit",
-            shortcut: "",
-            cmd: Cmd::RunPdfAAudit,
-        },
-        PaletteEntry {
-            zh: "导出当前 PDF 为 PDF/A 归档",
-            en: "Export Active PDF to PDF/A Archive",
-            shortcut: "",
-            cmd: Cmd::ExportActivePdfA,
-        },
-        PaletteEntry {
-            zh: "加密当前 PDF（AES-256 / 权限控制）",
-            en: "Encrypt Active PDF (AES-256 / Permissions)",
-            shortcut: "",
-            cmd: Cmd::EncryptActivePdf,
-        },
-        PaletteEntry {
-            zh: "移除 PDF 加密（需所有者密码）",
-            en: "Unlock & Remove PDF Encryption (Owner Password)",
-            shortcut: "",
-            cmd: Cmd::DecryptActivePdf,
-        },
-        PaletteEntry {
-            zh: "数字签名当前 PDF（PAdES / PKCS#7）",
-            en: "Digitally Sign Active PDF (PAdES / PKCS#7)",
-            shortcut: "",
-            cmd: Cmd::SignActivePdf,
-        },
-        PaletteEntry {
-            zh: "重新验证数字签名",
-            en: "Re-verify Digital Signatures",
-            shortcut: "",
-            cmd: Cmd::VerifyActiveSignatures,
-        },
-        PaletteEntry {
-            zh: "离线生成自签 X.509 签名证书 (.p12)",
-            en: "Generate Offline Self-Signed Certificate (.p12)",
-            shortcut: "",
-            cmd: Cmd::GenerateSelfSignedCert,
-        },
-        PaletteEntry {
-            zh: "导入受信任根 CA 证书到离线信任库",
-            en: "Import Trusted CA Certificate to Offline TrustStore",
-            shortcut: "",
-            cmd: Cmd::ImportTrustCa,
-        },
-        PaletteEntry {
-            zh: "导出当前 PDF（MD / Word / HTML / Excel / 图像）",
-            en: "Export Active PDF (MD / DOCX / HTML / XLSX / Images)",
-            shortcut: "",
-            cmd: Cmd::ExportActivePdf,
-        },
-        PaletteEntry {
-            zh: "从文档创建 PDF（Markdown / Word / HTML / Excel / CSV）",
-            en: "Create PDF from Document (MD / DOCX / HTML / XLSX / CSV)",
-            shortcut: "",
-            cmd: Cmd::CreatePdfFromDocuments,
-        },
-        PaletteEntry {
-            zh: "从图像 / 多页 TIFF / SVG 合成 PDF",
-            en: "Create PDF from Images / Multi-page TIFF / SVG",
-            shortcut: "",
-            cmd: Cmd::CreatePdfFromImages,
-        },
-        PaletteEntry {
-            zh: "应用密文脱敏（永久抹除底层文字与像素）",
-            en: "Apply Redactions (Permanent Erasure)",
-            shortcut: "",
-            cmd: Cmd::PromptApplyRedactions,
-        },
-        PaletteEntry {
-            zh: "查找文档文字",
-            en: "Find in Document",
-            shortcut: "Ctrl+F",
-            cmd: Cmd::ToggleFind,
-        },
-        PaletteEntry {
-            zh: "识别当前页文字（离线 OCR）",
-            en: "OCR Current Page (Offline)",
-            shortcut: "Ctrl+Shift+O",
-            cmd: Cmd::OcrCurrentPage,
-        },
-        PaletteEntry {
-            zh: "后台识别整本扫描 PDF（离线 OCR）",
-            en: "OCR Entire Document in Background",
-            shortcut: "",
-            cmd: Cmd::OcrWholeDocument,
-        },
-        PaletteEntry {
-            zh: "切换视口自动 OCR",
-            en: "Toggle Viewport Auto-OCR",
-            shortcut: "",
-            cmd: Cmd::ToggleAutoOcr,
-        },
-        PaletteEntry {
-            zh: "切换 OCR 置信度检视层",
-            en: "Toggle OCR Confidence Overlay",
-            shortcut: "",
-            cmd: Cmd::ToggleOcrOverlay,
-        },
-        PaletteEntry {
-            zh: "适应页面宽度",
-            en: "Fit to Page Width",
-            shortcut: "Ctrl+1",
-            cmd: Cmd::FitWidth,
-        },
-        PaletteEntry {
-            zh: "适应整页显示",
-            en: "Fit Whole Page",
-            shortcut: "Ctrl+0",
-            cmd: Cmd::FitPage,
-        },
-        PaletteEntry {
-            zh: "实际大小（100%）",
-            en: "Actual Size (100%)",
-            shortcut: "",
-            cmd: Cmd::ZoomReset,
-        },
-        PaletteEntry {
-            zh: "切换单页 / 双页对开视图",
-            en: "Toggle Single / Facing Two-Page View",
-            shortcut: "",
-            cmd: Cmd::ToggleFacingMode,
-        },
-        PaletteEntry {
-            zh: "切换纸张阅读滤镜（白底 / 护眼 / 夜间反色）",
-            en: "Cycle Paper Reading Mode (Normal / Sepia / Dark)",
-            shortcut: "",
-            cmd: Cmd::CycleRenderTheme,
-        },
-        PaletteEntry {
-            zh: "切换界面亮暗主题",
-            en: "Toggle UI Light / Dark Theme",
-            shortcut: "",
-            cmd: Cmd::ToggleUiTheme,
-        },
-        PaletteEntry {
-            zh: "切换界面语言（简体中文 / English）",
-            en: "Switch Language (Chinese / English)",
-            shortcut: "",
-            cmd: Cmd::ToggleLocale,
-        },
-        PaletteEntry {
-            zh: "查看文档属性",
-            en: "Document Properties",
-            shortcut: "Ctrl+D",
-            cmd: Cmd::ShowProperties,
-        },
-        PaletteEntry {
-            zh: "撤销",
-            en: "Undo",
-            shortcut: "Ctrl+Z",
-            cmd: Cmd::Undo,
-        },
-        PaletteEntry {
-            zh: "重做",
-            en: "Redo",
-            shortcut: "Ctrl+Y",
-            cmd: Cmd::Redo,
-        },
-    ]
+pub(crate) fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let hay: Vec<char> = haystack.chars().flat_map(char::to_lowercase).collect();
+    let ned: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if ned.is_empty() {
+        return Some(0);
+    }
+    let mut score = 0i32;
+    let mut hi = 0usize;
+    let mut prev_match: Option<usize> = None;
+    for &nc in &ned {
+        let mut found = None;
+        while hi < hay.len() {
+            if hay[hi] == nc {
+                found = Some(hi);
+                hi += 1;
+                break;
+            }
+            hi += 1;
+        }
+        let pos = found?;
+        score += 10;
+        if pos == 0 {
+            score += 24;
+        } else if matches!(hay[pos - 1], ' ' | ':' | '/' | '(' | '-' | '：' | '（') {
+            score += 16;
+        }
+        if let Some(prev) = prev_match {
+            if pos == prev + 1 {
+                score += 14;
+            } else {
+                score -= (pos - prev - 1).min(8) as i32;
+            }
+        }
+        prev_match = Some(pos);
+    }
+    Some(score - (hay.len() as i32 / 8))
 }
 
 /// Interactive fuzzy Command Palette modal state.
@@ -290,6 +63,7 @@ pub(crate) struct CommandPalette {
     pub visible: bool,
     pub query: String,
     pub selected: usize,
+    scroll_to_selected: bool,
 }
 
 impl CommandPalette {
@@ -298,6 +72,7 @@ impl CommandPalette {
         self.visible = true;
         self.query.clear();
         self.selected = 0;
+        self.scroll_to_selected = true;
     }
 
     /// Close the command palette.
@@ -305,24 +80,22 @@ impl CommandPalette {
         self.visible = false;
         self.query.clear();
         self.selected = 0;
+        self.scroll_to_selected = false;
     }
 
-    /// Draw the palette modal and return any chosen [`Cmd`].
-    pub fn show(&mut self, ctx: &egui::Context, locale: Locale, palette: Palette) -> Option<Cmd> {
+    /// Draw the palette modal inside a single `Order::Middle` `Area` (dimmed scrim + card).
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        locale: Locale,
+        palette: Palette,
+        allow_keyboard: bool,
+    ) -> Option<Cmd> {
         if !self.visible {
             return None;
         }
-        let entries = palette_entries();
-        let needle = self.query.trim().to_ascii_lowercase();
-        let filtered: Vec<&PaletteEntry> = entries
-            .iter()
-            .filter(|e| {
-                needle.is_empty()
-                    || e.zh.to_ascii_lowercase().contains(&needle)
-                    || e.en.to_ascii_lowercase().contains(&needle)
-            })
-            .collect();
-
+        let ime_busy = is_ime_busy(ctx);
+        let filtered = filter_and_rank_entries(self.query.trim());
         if !filtered.is_empty() {
             self.selected = self.selected.min(filtered.len() - 1);
         } else {
@@ -332,79 +105,81 @@ impl CommandPalette {
         let mut chosen: Option<Cmd> = None;
         let mut close_now = false;
 
-        ctx.input_mut(|i| {
-            if i.consume_key(Modifiers::NONE, Key::Escape) {
-                close_now = true;
-            } else if i.consume_key(Modifiers::NONE, Key::ArrowDown) && !filtered.is_empty() {
-                self.selected = (self.selected + 1) % filtered.len();
-            } else if i.consume_key(Modifiers::NONE, Key::ArrowUp) && !filtered.is_empty() {
-                self.selected = (self.selected + filtered.len() - 1) % filtered.len();
-            } else if i.consume_key(Modifiers::NONE, Key::Enter)
-                && let Some(entry) = filtered.get(self.selected)
-            {
-                chosen = Some(entry.cmd.clone());
-                close_now = true;
+        if allow_keyboard {
+            if ime_busy {
+                // Swallow OS-leaked Enter/Escape while IME is composing/committing so
+                // the singleline TextEdit never blurs mid-composition.
+                ctx.input_mut(|i| {
+                    let _ = i.consume_key(Modifiers::NONE, Key::Enter);
+                    let _ = i.consume_key(Modifiers::NONE, Key::Escape);
+                });
+            } else {
+                ctx.input_mut(|i| {
+                    if i.consume_key(Modifiers::NONE, Key::Escape) {
+                        close_now = true;
+                    } else if i.consume_key(Modifiers::NONE, Key::ArrowDown) && !filtered.is_empty()
+                    {
+                        self.selected = (self.selected + 1) % filtered.len();
+                        self.scroll_to_selected = true;
+                    } else if i.consume_key(Modifiers::NONE, Key::ArrowUp) && !filtered.is_empty() {
+                        self.selected = (self.selected + filtered.len() - 1) % filtered.len();
+                        self.scroll_to_selected = true;
+                    } else if i.consume_key(Modifiers::NONE, Key::Enter)
+                        && let Some(entry) = filtered.get(self.selected)
+                    {
+                        chosen = Some(entry.cmd.clone());
+                        close_now = true;
+                    }
+                });
             }
-        });
+        }
 
-        egui::Window::new(locale.pick("命令面板", "Command Palette"))
-            .collapsible(false)
-            .resizable(false)
-            .title_bar(false)
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 86.0])
-            .default_width(500.0)
-            .max_width(500.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(palette.panel_bg)
-                    .stroke(egui::Stroke::new(1.2, palette.border))
-                    .corner_radius(8u8)
-                    .inner_margin(egui::Margin::same(10))
-                    .shadow(egui::Shadow {
-                        offset: [0, 6],
-                        blur: 18,
-                        spread: 0,
-                        color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 48),
-                    }),
-            )
+        let screen = ctx.content_rect();
+        let card_w = 520.0_f32.min((screen.width() - 32.0).max(260.0));
+        let card_x = screen.center().x - card_w * 0.5;
+        let card_y = screen.top() + 76.0;
+        let card_max_h = (screen.bottom() - card_y - 24.0).max(160.0);
+        let card_bounds = Rect::from_min_size(pos2(card_x, card_y), vec2(card_w, card_max_h));
+
+        let card_rect_id = Id::NULL.with("rpg_command_palette_card_rect");
+        let shield_rect = ctx
+            .data(|d| d.get_temp::<Rect>(card_rect_id))
+            .filter(|r| card_bounds.intersects(*r))
+            .unwrap_or(card_bounds);
+
+        // Single Area holds dimmed scrim first, tight card shield second, and interactive card last:
+        // zero z-order flip and zero padding click-through!
+        Area::new(Id::NULL.with("rpg_command_palette_area"))
+            .fixed_pos(screen.min)
+            .default_size(screen.size())
+            .order(Order::Middle)
+            .movable(false)
             .show(ctx, |ui| {
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.query)
-                        .hint_text(locale.pick("搜索命令...", "Search commands..."))
-                        .desired_width(f32::INFINITY),
+                ui.painter().rect_filled(screen, 0u8, palette.backdrop);
+                let (_, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+                if allow_keyboard
+                    && (bg_resp.clicked()
+                        || bg_resp.secondary_clicked()
+                        || bg_resp.middle_clicked()
+                        || bg_resp.drag_started())
+                {
+                    close_now = true;
+                }
+                let _ = ui.interact(
+                    shield_rect,
+                    ui.scope_id().with("rpg_palette_card_shield"),
+                    Sense::click_and_drag(),
                 );
-                resp.request_focus();
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .max_height(320.0)
-                    .show(ui, |ui| {
-                        for (idx, entry) in filtered.iter().enumerate() {
-                            let is_sel = idx == self.selected;
-                            let label = locale.pick(entry.zh, entry.en);
-                            let row_resp = ui.horizontal(|ui| {
-                                let btn = ui.selectable_label(is_sel, label);
-                                if !entry.shortcut.is_empty() {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.colored_label(palette.text_muted, entry.shortcut);
-                                        },
-                                    );
-                                }
-                                btn
-                            });
-                            if row_resp.inner.clicked() {
-                                chosen = Some(entry.cmd.clone());
-                                close_now = true;
-                            }
-                        }
-                        if filtered.is_empty() {
-                            ui.colored_label(
-                                palette.text_muted,
-                                locale.pick("未找到匹配命令", "No matching commands"),
-                            );
-                        }
-                    });
+
+                ui.scope_builder(UiBuilder::new().max_rect(card_bounds), |ui| {
+                    let (out, painted_rect) =
+                        self.draw_card(ui, &filtered, locale, palette, allow_keyboard);
+                    ctx.data_mut(|d| d.insert_temp(card_rect_id, painted_rect));
+                    if let Some(c) = out {
+                        chosen = Some(c);
+                        close_now = true;
+                    }
+                });
             });
 
         if close_now {
@@ -412,4 +187,152 @@ impl CommandPalette {
         }
         chosen
     }
+
+    fn draw_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        filtered: &[&PaletteEntry],
+        locale: Locale,
+        palette: Palette,
+        allow_keyboard: bool,
+    ) -> (Option<Cmd>, Rect) {
+        let mut chosen = None;
+        let frame_resp = Frame::new()
+            .fill(palette.panel)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(10u8)
+            .inner_margin(Margin::same(10))
+            .shadow(egui::Shadow {
+                offset: [0, 8],
+                blur: 24,
+                spread: 0,
+                color: palette.page_shadow,
+            })
+            .show(ui, |ui| {
+                ui.set_width((ui.available_width()).max(220.0));
+                ui.horizontal(|ui| {
+                    let (icon_r, _) = ui.allocate_exact_size(vec2(22.0, 30.0), Sense::hover());
+                    glyph(
+                        ui.painter(),
+                        icon_r.center(),
+                        ph::MAGNIFYING_GLASS,
+                        15.0,
+                        palette.minor,
+                    );
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.query)
+                            .id(Id::NULL.with("rpg_command_palette_input"))
+                            .hint_text(
+                                locale.pick("输入关键词模糊搜索命令…", "Fuzzy search commands…"),
+                            )
+                            .margin(Margin::symmetric(10, 7))
+                            .desired_width(f32::INFINITY),
+                    );
+                    if resp.changed() {
+                        self.selected = 0;
+                        self.scroll_to_selected = true;
+                    }
+                    if allow_keyboard {
+                        resp.request_focus();
+                    }
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(2.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("rpg_palette_list")
+                    .max_height(338.0)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                        for (idx, entry) in filtered.iter().enumerate() {
+                            let is_sel = idx == self.selected;
+                            if draw_palette_row(
+                                ui,
+                                entry,
+                                is_sel,
+                                is_sel && self.scroll_to_selected,
+                                locale,
+                                palette,
+                            ) {
+                                chosen = Some(entry.cmd.clone());
+                            }
+                        }
+                        self.scroll_to_selected = false;
+                        if filtered.is_empty() {
+                            ui.add_space(8.0);
+                            ui.colored_label(
+                                palette.muted,
+                                locale.pick("未找到匹配命令", "No matching commands"),
+                            );
+                        }
+                    });
+            });
+        (chosen, frame_resp.response.rect)
+    }
+}
+
+fn filter_and_rank_entries(needle: &str) -> Vec<&'static PaletteEntry> {
+    if needle.is_empty() {
+        return PALETTE_ENTRIES.iter().collect();
+    }
+    let mut scored: Vec<(i32, usize, &'static PaletteEntry)> = PALETTE_ENTRIES
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, e)| {
+            let best = match (fuzzy_score(e.zh, needle), fuzzy_score(e.en, needle)) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            }?;
+            Some((best, idx, e))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, e)| e).collect()
+}
+
+fn draw_palette_row(
+    ui: &mut egui::Ui,
+    entry: &PaletteEntry,
+    is_sel: bool,
+    scroll_into_view: bool,
+    locale: Locale,
+    t: Palette,
+) -> bool {
+    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if scroll_into_view {
+        resp.scroll_to_me(Some(Align::Center));
+    }
+    if is_sel || resp.hovered() {
+        ui.painter()
+            .rect_filled(row, 6u8, if is_sel { t.selected } else { t.hover });
+    }
+    if is_sel {
+        let bar = Rect::from_center_size(pos2(row.left() + 2.5, row.center().y), vec2(3.0, 14.0));
+        ui.painter().rect_filled(bar, 2u8, t.accent);
+    }
+    let sc_w = if entry.shortcut.is_empty() {
+        0.0
+    } else {
+        crate::theme::text_width(ui.painter(), entry.shortcut, mono(11.5)) + 16.0
+    };
+    short(
+        ui.painter(),
+        pos2(row.left() + 12.0, row.center().y),
+        locale.pick(entry.zh, entry.en),
+        font(13.0),
+        if is_sel { t.accent } else { t.text },
+        (row.width() - sc_w - 20.0).max(40.0),
+    );
+    if !entry.shortcut.is_empty() {
+        ui.painter().text(
+            pos2(row.right() - 10.0, row.center().y),
+            Align2::RIGHT_CENTER,
+            entry.shortcut,
+            mono(11.5),
+            t.muted,
+        );
+    }
+    resp.clicked()
 }

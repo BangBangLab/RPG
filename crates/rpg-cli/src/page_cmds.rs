@@ -78,6 +78,7 @@ pub(crate) fn cmd_split(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub(crate) fn cmd_organize(args: &[String]) -> Result<()> {
     let mut input: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;

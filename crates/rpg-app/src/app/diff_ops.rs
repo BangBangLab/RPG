@@ -1,31 +1,26 @@
-//! Asynchronous Multi-Document Diff Studio controllers and non-blocking background preview renderer.
+//! Asynchronous Multi-Document Diff Studio controllers driven by the persistent
+//! reusable background preview worker (`diff_worker.rs`).
 
 use super::RpgApp;
+use super::convert_ops::load_optional_ocr;
+use super::diff_worker::{DiffPreviewPayload, DiffPreviewReq};
 use super::jobs::JobOutcome;
-use eframe::egui::{ColorImage, TextureOptions};
-use rpg_diff::{
-    ReportRenderContext, compare_pdfs, diff_raster_bitmaps, write_diff_report_html,
-    write_diff_report_pdf,
-};
+use eframe::egui::TextureOptions;
+use rpg_diff::{ReportRenderContext, compare_pdfs, write_diff_report_html, write_diff_report_pdf};
 use rpg_io::OpenPolicy;
 use rpg_model::DiffOptions;
 use rpg_pdf::PdfDocument;
-use rpg_render::{RenderTheme, rasterize_page};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-
-/// Background-rendered preview bitmaps for a single aligned Diff slot.
-pub(super) struct DiffPreviewPayload {
-    pub generation: u64,
-    pub slot_idx: usize,
-    pub page_a: Option<(ColorImage, [f32; 2])>,
-    pub page_b: Option<(ColorImage, [f32; 2])>,
-    pub heatmap: Option<(ColorImage, [f32; 2])>,
-}
+use std::sync::atomic::Ordering;
 
 impl RpgApp {
+    pub(super) fn invalidate_diff_preview_gen(&mut self) {
+        let next = self.diff_preview_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.diff_state.preview_gen = next;
+    }
+
     pub(super) fn diff_pick_doc_dialog(&mut self, is_a: bool) {
-        if !self.interactive {
+        if !self.interactive || !self.ensure_not_busy() {
             return;
         }
         let Some(path) = rfd::FileDialog::new()
@@ -70,17 +65,40 @@ impl RpgApp {
     }
 
     pub(super) fn diff_use_active_as_a(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
         self.diff_state.doc_a = Some(Arc::clone(&tab.doc));
         self.diff_state.doc_a_label = tab.title.clone();
         self.diff_state.doc_a_path = tab.path.clone();
-        self.diff_state.report = None;
-        self.diff_state.requested_preview = None;
+        self.diff_state.invalidate_results();
+        self.invalidate_diff_preview_gen();
+    }
+
+    pub(super) fn diff_swap_docs(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
+        std::mem::swap(&mut self.diff_state.doc_a, &mut self.diff_state.doc_b);
+        std::mem::swap(
+            &mut self.diff_state.doc_a_label,
+            &mut self.diff_state.doc_b_label,
+        );
+        std::mem::swap(
+            &mut self.diff_state.doc_a_path,
+            &mut self.diff_state.doc_b_path,
+        );
+        self.diff_state.invalidate_results();
+        self.invalidate_diff_preview_gen();
     }
 
     pub(super) fn diff_run_compare(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
         let (Some(doc_a), Some(doc_b)) = (
             self.diff_state.doc_a.as_ref().map(Arc::clone),
             self.diff_state.doc_b.as_ref().map(Arc::clone),
@@ -94,6 +112,8 @@ impl RpgApp {
             ));
             return;
         }
+        let id_a = doc_a.doc_id();
+        let id_b = doc_b.doc_id();
         let opts = DiffOptions {
             align_mode: self.diff_state.align_mode,
             ignore_whitespace: self.diff_state.ignore_whitespace,
@@ -101,27 +121,38 @@ impl RpgApp {
             visual_diff: true,
             visual_dpi: 120.0,
             pixel_threshold: 18,
-            auto_ocr: false,
+            auto_ocr: self.diff_state.auto_ocr,
             limits: self.limits,
         };
+        let label_a = self.diff_state.doc_a_label.clone();
+        let label_b = self.diff_state.doc_b_label.clone();
         let locale = self.locale;
         let label = locale
             .pick("正在对比 PDF 文档...", "Comparing PDFs...")
             .to_owned();
         if !self.jobs.spawn(label, move |token| {
-            match compare_pdfs(&doc_a, &doc_b, &opts, None, &token) {
-                Ok(rep) => JobOutcome {
-                    message: format!(
-                        "{}: {} {}, {} {}",
-                        locale.pick("对比完成", "Diff complete"),
-                        rep.summary.modified_pages,
-                        locale.pick("页修改", "modified"),
-                        rep.summary.total_text_hunks,
-                        locale.pick("处文本差异", "text hunks")
-                    ),
-                    diff_report: Some(rep),
-                    ..JobOutcome::default()
-                },
+            let (ocr, ocr_note) = load_optional_ocr(opts.auto_ocr, locale);
+            match compare_pdfs(&doc_a, &doc_b, &opts, ocr.as_ref(), &token) {
+                Ok(mut rep) => {
+                    if !label_a.is_empty() {
+                        rep.doc_a_label = label_a;
+                    }
+                    if !label_b.is_empty() {
+                        rep.doc_b_label = label_b;
+                    }
+                    JobOutcome {
+                        message: format!(
+                            "{}: {} {}, {} {}{ocr_note}",
+                            locale.pick("对比完成", "Diff complete"),
+                            rep.summary.modified_pages,
+                            locale.pick("页修改", "modified"),
+                            rep.summary.total_text_hunks,
+                            locale.pick("处文本差异", "text hunks")
+                        ),
+                        diff_report: Some((id_a, id_b, Arc::new(rep))),
+                        ..JobOutcome::default()
+                    }
+                }
                 Err(err) => JobOutcome {
                     message: format!("{}: {err}", locale.pick("对比失败", "Diff failed")),
                     ..JobOutcome::default()
@@ -133,7 +164,7 @@ impl RpgApp {
     }
 
     pub(super) fn diff_export_report(&mut self, as_pdf: bool) {
-        if !self.interactive {
+        if !self.interactive || !self.ensure_not_busy() {
             return;
         }
         let Some(report) = self.diff_state.report.clone() else {
@@ -214,7 +245,7 @@ impl RpgApp {
         }
     }
 
-    /// Schedule background rasterization (and lazy heatmap diff reusing A/B bitmaps) without blocking UI.
+    /// Enqueue slot preview rendering onto the single persistent background diff worker.
     pub(super) fn request_diff_slot_preview(&mut self) {
         let Some(rep) = self.diff_state.report.as_ref() else {
             return;
@@ -227,74 +258,72 @@ impl RpgApp {
         if self.diff_state.requested_preview == Some((slot_idx, want_hm)) {
             return;
         }
+        let prev_slot = self.diff_state.requested_preview.map(|(s, _)| s);
+        if prev_slot != Some(slot_idx) {
+            self.diff_state.tex_a = None;
+            self.diff_state.tex_b = None;
+            self.diff_state.tex_heatmap = None;
+            self.diff_state.preview_pan = eframe::egui::Vec2::ZERO;
+        }
         self.diff_state.requested_preview = Some((slot_idx, want_hm));
-        self.diff_state.preview_gen = self.diff_state.preview_gen.wrapping_add(1);
-        let generation = self.diff_state.preview_gen;
+        self.diff_state.preview_loading = true;
+        self.ctx.request_repaint();
+        let generation = self.diff_preview_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.diff_state.preview_gen = generation;
 
         let slot = &rep.pages[slot_idx];
-        let page_a = slot.page_a;
-        let page_b = slot.page_b;
-        let doc_a = self.diff_state.doc_a.as_ref().map(Arc::clone);
-        let doc_b = self.diff_state.doc_b.as_ref().map(Arc::clone);
-        let limits = self.limits;
-        let tx = self.diff_preview_tx.clone();
-        let wake_ctx = self.ctx.clone();
-
-        let _ = std::thread::Builder::new()
-            .name("rpg-diff-preview".into())
-            .stack_size(16 * 1024 * 1024)
-            .spawn(move || {
-                let res = catch_unwind(AssertUnwindSafe(|| {
-                    render_slot_payload(&SlotRenderReq {
-                        generation,
-                        slot_idx,
-                        doc_a: doc_a.as_deref(),
-                        page_a,
-                        doc_b: doc_b.as_deref(),
-                        page_b,
-                        want_heatmap: want_hm,
-                        limits: &limits,
-                    })
-                }));
-                if let Ok(payload) = res {
-                    let _ = tx.send(payload);
-                    wake_ctx.request_repaint();
-                }
-            });
-    }
-
-    /// Drain completed background diff preview bitmaps and upload textures in < 0.2 ms.
-    pub(super) fn poll_diff_preview(&mut self) {
-        while let Ok(payload) = self.diff_preview_rx.try_recv() {
-            if payload.generation != self.diff_state.preview_gen {
-                continue;
-            }
-            let s = payload.slot_idx;
-            self.diff_state.tex_a = payload.page_a.map(|(img, sz)| {
-                (
-                    self.ctx
-                        .load_texture(format!("diff_a_{s}"), img, TextureOptions::LINEAR),
-                    sz,
-                )
-            });
-            self.diff_state.tex_b = payload.page_b.map(|(img, sz)| {
-                (
-                    self.ctx
-                        .load_texture(format!("diff_b_{s}"), img, TextureOptions::LINEAR),
-                    sz,
-                )
-            });
-            self.diff_state.tex_heatmap = payload.heatmap.map(|(img, sz)| {
-                (
-                    self.ctx
-                        .load_texture(format!("diff_hm_{s}"), img, TextureOptions::LINEAR),
-                    sz,
-                )
-            });
+        let req = DiffPreviewReq {
+            generation,
+            slot_idx,
+            doc_a: self.diff_state.doc_a.as_ref().map(Arc::clone),
+            page_a: slot.page_a,
+            doc_b: self.diff_state.doc_b.as_ref().map(Arc::clone),
+            page_b: slot.page_b,
+            want_heatmap: want_hm,
+            limits: self.limits,
+        };
+        if self.diff_preview_req_tx.send(req).is_err() {
+            self.diff_state.preview_loading = false;
         }
     }
 
-    /// Headless test helper to load two documents and render Diff Studio synchronously for visual scenario 12.
+    /// Drain completed background diff preview bitmaps and upload textures cleanly.
+    pub(super) fn poll_diff_preview(&mut self) {
+        while let Ok(payload) = self.diff_preview_rx.try_recv() {
+            self.install_diff_preview_payload(payload);
+        }
+    }
+
+    fn install_diff_preview_payload(&mut self, payload: DiffPreviewPayload) {
+        if self.diff_state.report.is_none() || payload.generation != self.diff_state.preview_gen {
+            return;
+        }
+        let s = payload.slot_idx;
+        self.diff_state.preview_loading = false;
+        self.diff_state.tex_a = payload.page_a.map(|(img, sz)| {
+            (
+                self.ctx
+                    .load_texture(format!("diff_a_{s}"), img, TextureOptions::LINEAR),
+                sz,
+            )
+        });
+        self.diff_state.tex_b = payload.page_b.map(|(img, sz)| {
+            (
+                self.ctx
+                    .load_texture(format!("diff_b_{s}"), img, TextureOptions::LINEAR),
+                sz,
+            )
+        });
+        self.diff_state.tex_heatmap = payload.heatmap.map(|(img, sz)| {
+            (
+                self.ctx
+                    .load_texture(format!("diff_hm_{s}"), img, TextureOptions::LINEAR),
+                sz,
+            )
+        });
+    }
+
+    /// Headless test helper to load two documents and render Diff Studio synchronously.
     #[cfg(test)]
     pub(crate) fn load_diff_docs_and_compare_sync(
         &mut self,
@@ -324,94 +353,21 @@ impl RpgApp {
                 .unwrap_or(0);
             let slot = &rep.pages[slot_idx];
             self.diff_state.active_slot = slot_idx;
-            self.diff_state.preview_gen = self.diff_state.preview_gen.wrapping_add(1);
-            let payload = render_slot_payload(&SlotRenderReq {
-                generation: self.diff_state.preview_gen,
+            let generation = self.diff_preview_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            self.diff_state.preview_gen = generation;
+            let payload = super::diff_worker::render_slot_payload(&DiffPreviewReq {
+                generation,
                 slot_idx,
-                doc_a: Some(&doc_a),
+                doc_a: Some(doc_a),
                 page_a: slot.page_a,
-                doc_b: Some(&doc_b),
+                doc_b: Some(doc_b),
                 page_b: slot.page_b,
                 want_heatmap: true,
-                limits: &self.limits,
+                limits: self.limits,
             });
-            let _ = self.diff_preview_tx.send(payload);
             self.diff_state.requested_preview = Some((slot_idx, self.diff_state.show_heatmap));
-            self.diff_state.report = Some(rep);
-            self.poll_diff_preview();
+            self.diff_state.report = Some(Arc::new(rep));
+            self.install_diff_preview_payload(payload);
         }
-    }
-}
-
-struct SlotRenderReq<'a> {
-    generation: u64,
-    slot_idx: usize,
-    doc_a: Option<&'a PdfDocument>,
-    page_a: Option<rpg_model::PageIndex>,
-    doc_b: Option<&'a PdfDocument>,
-    page_b: Option<rpg_model::PageIndex>,
-    want_heatmap: bool,
-    limits: &'a rpg_model::ResourceLimits,
-}
-
-fn render_slot_payload(req: &SlotRenderReq<'_>) -> DiffPreviewPayload {
-    let scale = 110.0f32 / 72.0;
-    let rast_a = match (req.doc_a, req.page_a) {
-        (Some(d), Some(p)) => d.page_metrics(p).ok().and_then(|m| {
-            rasterize_page(d, p, scale, RenderTheme::Normal, true, req.limits)
-                .ok()
-                .map(|bmp| (bmp, [m.width_pt, m.height_pt]))
-        }),
-        _ => None,
-    };
-    let rast_b = match (req.doc_b, req.page_b) {
-        (Some(d), Some(p)) => d.page_metrics(p).ok().and_then(|m| {
-            rasterize_page(d, p, scale, RenderTheme::Normal, true, req.limits)
-                .ok()
-                .map(|bmp| (bmp, [m.width_pt, m.height_pt]))
-        }),
-        _ => None,
-    };
-
-    // Reuse already-rasterized A and B bitmaps — ZERO redundant rasterization!
-    let heatmap = if req.want_heatmap
-        && let (Some((ba, sza)), Some((bb, szb))) = (&rast_a, &rast_b)
-    {
-        let pt_w = sza[0].max(szb[0]);
-        let pt_h = sza[1].max(szb[1]);
-        diff_raster_bitmaps(ba, bb, pt_w, pt_h, 18, req.limits)
-            .ok()
-            .map(|hm| {
-                (
-                    ColorImage::from_rgba_unmultiplied(
-                        [hm.width as usize, hm.height as usize],
-                        &hm.rgba,
-                    ),
-                    [pt_w, pt_h],
-                )
-            })
-    } else {
-        None
-    };
-
-    let page_a_img = rast_a.map(|(b, sz)| {
-        (
-            ColorImage::from_rgba_unmultiplied([b.width as usize, b.height as usize], &b.rgba),
-            sz,
-        )
-    });
-    let page_b_img = rast_b.map(|(b, sz)| {
-        (
-            ColorImage::from_rgba_unmultiplied([b.width as usize, b.height as usize], &b.rgba),
-            sz,
-        )
-    });
-
-    DiffPreviewPayload {
-        generation: req.generation,
-        slot_idx: req.slot_idx,
-        page_a: page_a_img,
-        page_b: page_b_img,
-        heatmap,
     }
 }

@@ -19,6 +19,7 @@ pub mod ocr;
 pub mod organize;
 pub mod page;
 pub mod pdfa;
+mod rich_text;
 pub mod search;
 pub mod security;
 pub mod text;
@@ -29,8 +30,8 @@ pub use batch::{
     BatchSummaryReport, WatermarkSpec,
 };
 pub use content_edit::{
-    ContentEditId, EditableImage, EditableTextBlock, PageContentEdits, TextAlign, TextBlockStyle,
-    TextFontFamily,
+    ContentEditId, EditableImage, EditableTextBlock, PageContentEdits, RichTextRun, RunStyle,
+    TextAlign, TextBlockStyle, TextFontFamily,
 };
 pub use coords::{
     PagePoint, PageRect, PageTransform, PdfPoint, PdfRect, PixelPoint, PixelRect, Quad, Rotation,
@@ -53,6 +54,7 @@ pub use pdfa::{
     PdfAAssociationKind, PdfAAttachment, PdfAAuditReport, PdfACheckItem, PdfACheckSeverity,
     PdfAConversionMode, PdfALevel,
 };
+pub use rich_text::normalize_runs;
 pub use search::{SearchHit, SearchOptions};
 pub use security::{
     CertSummary, DocMdpPermission, EncryptPolicy, EncryptionAlgorithm, IntegrityStatus,

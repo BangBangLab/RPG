@@ -5,6 +5,8 @@
 use super::RpgApp;
 use super::jobs::{JobOutcome, LoadedImagePayload};
 use crate::chrome::InsertLocation;
+use crate::i18n::Locale;
+use crate::tab_nav::bytes_fingerprint;
 use eframe::egui::{ColorImage, TextureOptions};
 use rpg_edit::{
     DeletePagesCmd, InsertExternalPagesCmd, InsertImagePagesCmd, ReplacePagesCmd, RotatePagesCmd,
@@ -19,7 +21,7 @@ const MAX_GUI_IMAGE_PIXELS: u64 = 36_000_000;
 
 impl RpgApp {
     pub(super) fn pick_external_insert_pdf_dialog(&mut self) {
-        if !self.interactive {
+        if !self.interactive || !self.ensure_not_busy() {
             return;
         }
         let Some(path) = rfd::FileDialog::new()
@@ -28,6 +30,7 @@ impl RpgApp {
         else {
             return;
         };
+        let session_gen = self.ext_insert_modal.session_gen;
         let limits = self.limits;
         let locale = self.locale;
         let label = locale
@@ -37,13 +40,15 @@ impl RpgApp {
             match PdfDocument::open(&path, "", OpenPolicy::Auto, &limits) {
                 Ok(doc) => {
                     if doc.is_encrypted() {
+                        let err = locale
+                            .pick(
+                                "加密 PDF 暂不支持直接插入，请先在「安全」工作台移除加密",
+                                "Encrypted PDFs cannot be inserted directly; unlock in Security studio first",
+                            )
+                            .to_owned();
                         JobOutcome {
-                            message: locale
-                                .pick(
-                                    "暂不支持插入加密 PDF 的页面",
-                                    "Encrypted external PDFs are not supported",
-                                )
-                                .to_owned(),
+                            message: err.clone(),
+                            external_pdf_error: Some((session_gen, err)),
                             ..JobOutcome::default()
                         }
                     } else {
@@ -54,18 +59,22 @@ impl RpgApp {
                                 locale.pick("已加载外部 PDF", "Loaded external PDF"),
                                 locale.pick("页", "pages")
                             ),
-                            external_pdf_loaded: Some((path, Arc::new(doc))),
+                            external_pdf_loaded: Some((session_gen, path, Arc::new(doc))),
                             ..JobOutcome::default()
                         }
                     }
                 }
-                Err(err) => JobOutcome {
-                    message: format!(
+                Err(err) => {
+                    let msg = format!(
                         "{}: {err}",
                         locale.pick("读取外部 PDF 失败", "Failed to open external PDF")
-                    ),
-                    ..JobOutcome::default()
-                },
+                    );
+                    JobOutcome {
+                        message: msg.clone(),
+                        external_pdf_error: Some((session_gen, msg)),
+                        ..JobOutcome::default()
+                    }
+                }
             }
         }) {
             self.notify(locale.pick("已有后台任务正在执行", "Another background job is running"));
@@ -73,57 +82,52 @@ impl RpgApp {
     }
 
     pub(super) fn confirm_external_insert_pdf(&mut self) {
-        let Some(path) = self.ext_insert_modal.source_path.clone() else {
+        let (Some(path), Some(ext_doc)) = (
+            self.ext_insert_modal.source_path.clone(),
+            self.ext_insert_modal.source_doc.clone(),
+        ) else {
             return;
         };
-        let Some(ext_doc) = self.ext_insert_modal.source_doc.clone() else {
-            return;
-        };
-        let total_ext = ext_doc.page_count();
-        let spec = match PageRangeSpec::parse(&self.ext_insert_modal.range_expr, total_ext) {
-            Ok(s) => s,
-            Err(err) => {
-                self.ext_insert_modal.error = Some(err.to_string());
-                return;
-            }
-        };
-        let entries: Vec<PagePlanEntry> = spec
-            .pages()
-            .iter()
-            .map(|&p| {
-                let (w, h) = ext_doc
-                    .page_metrics(p)
-                    .map_or((595.28, 841.89), |m| (m.width_pt, m.height_pt));
-                PagePlanEntry::ExternalPdfPage {
-                    source_path: path.clone(),
-                    source_page: p,
-                    width_pt: w,
-                    height_pt: h,
-                    extra_rotation: Rotation::Deg0,
-                    crop_override: None,
+        let entries =
+            match build_external_plan_entries(&path, &ext_doc, &self.ext_insert_modal.range_expr) {
+                Ok(e) if !e.is_empty() => e,
+                Ok(_) => return,
+                Err(err) => {
+                    self.ext_insert_modal.error = Some(err);
+                    return;
                 }
-            })
-            .collect();
-        if entries.is_empty() {
-            return;
+            };
+        let replace_mode = self.ext_insert_modal.replace_mode;
+        let location = self.ext_insert_modal.location;
+        if let Some(msg) =
+            self.commit_external_entries(path, ext_doc, entries, replace_mode, location)
+        {
+            self.notify(msg);
+            self.ext_insert_modal.cancel();
         }
+    }
 
-        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
-            return;
-        };
+    fn commit_external_entries(
+        &mut self,
+        path: std::path::PathBuf,
+        ext_doc: Arc<PdfDocument>,
+        entries: Vec<PagePlanEntry>,
+        replace_mode: bool,
+        location: InsertLocation,
+    ) -> Option<String> {
+        let tab = self.tabs.get_mut(self.active_tab)?;
         if tab.doc.is_encrypted() || !tab.doc.security_info().can_assemble() {
             self.notify(self.locale.pick(
                 "受保护或加密文档禁止插入/替换页面",
                 "Page insertion/replacement is restricted on encrypted or protected PDFs",
             ));
-            return;
+            return None;
         }
         tab.ext_pdf_docs.insert(path, ext_doc);
         let total = tab.doc.page_count();
         let plan_len = tab.overlay.page_plan().map_or(total, |p| p.len());
         let added = entries.len();
-
-        if self.ext_insert_modal.replace_mode {
+        if replace_mode {
             let targets: Vec<usize> = if tab.org_selected.is_empty() {
                 vec![0]
             } else {
@@ -136,43 +140,36 @@ impl RpgApp {
             );
             tab.org_selected.clear();
             tab.org_selected.insert(first);
-            self.notify(match self.locale {
-                crate::i18n::Locale::ZhCn => format!("已替换为外部 PDF 的 {added} 页"),
-                crate::i18n::Locale::En => format!("Replaced with {added} external page(s)"),
-            });
-        } else {
-            let first_sel = tab.org_selected.iter().next().copied().unwrap_or(0);
-            let last_sel = tab.org_selected.iter().next_back().copied().unwrap_or(0);
-            let pos = match self.ext_insert_modal.location {
-                InsertLocation::BeforeSelected => first_sel.min(plan_len),
-                InsertLocation::AfterSelected => (last_sel + 1).min(plan_len),
-                InsertLocation::Beginning => 0,
-                InsertLocation::End => plan_len,
-            };
-            tab.history.execute(
-                Box::new(InsertExternalPagesCmd::new(pos, total, entries)),
-                &mut tab.overlay,
-            );
-            tab.org_selected.clear();
-            for i in pos..(pos + added) {
-                tab.org_selected.insert(i);
-            }
-            self.notify(match self.locale {
-                crate::i18n::Locale::ZhCn => {
-                    format!("已从第 {} 页起插入 {added} 页外部 PDF", pos + 1)
-                }
-                crate::i18n::Locale::En => {
-                    format!("Inserted {added} external page(s) at page {}", pos + 1)
-                }
+            return Some(match self.locale {
+                Locale::ZhCn => format!("已替换为外部 PDF 的 {added} 页"),
+                Locale::En => format!("Replaced with {added} external page(s)"),
             });
         }
-        self.ext_insert_modal.open = false;
-        self.ext_insert_modal.source_doc = None;
+        let first_sel = tab.org_selected.iter().next().copied().unwrap_or(0);
+        let last_sel = tab.org_selected.iter().next_back().copied().unwrap_or(0);
+        let pos = match location {
+            InsertLocation::BeforeSelected => first_sel.min(plan_len),
+            InsertLocation::AfterSelected => (last_sel + 1).min(plan_len),
+            InsertLocation::Beginning => 0,
+            InsertLocation::End => plan_len,
+        };
+        tab.history.execute(
+            Box::new(InsertExternalPagesCmd::new(pos, total, entries)),
+            &mut tab.overlay,
+        );
+        tab.org_selected.clear();
+        for i in pos..(pos + added) {
+            tab.org_selected.insert(i);
+        }
+        Some(match self.locale {
+            Locale::ZhCn => format!("已从第 {} 页起插入 {added} 页外部 PDF", pos + 1),
+            Locale::En => format!("Inserted {added} external page(s) at page {}", pos + 1),
+        })
     }
 
     /// Pick local images and decode/downscale them asynchronously off the UI thread.
     pub(super) fn insert_image_pages_dialog(&mut self) {
-        if !self.interactive {
+        if !self.interactive || !self.ensure_not_busy() {
             return;
         }
         let Some(tab) = self.tabs.get(self.active_tab) else {
@@ -199,22 +196,30 @@ impl RpgApp {
         let label = locale
             .pick("正在解码待插入图片...", "Decoding selected images...")
             .to_owned();
-        if !self.jobs.spawn(label, move |_| {
+        if !self.jobs.spawn(label, move |token| {
             let mut loaded = Vec::with_capacity(files.len());
             let mut failed = 0usize;
             for f in files {
+                if token.is_cancelled() {
+                    return JobOutcome {
+                        message: locale
+                            .pick("已取消图片插入", "Image insertion cancelled")
+                            .to_owned(),
+                        ..JobOutcome::default()
+                    };
+                }
                 match load_image_payload_bounded(&f, 220) {
                     Ok(p) => loaded.push(p),
                     Err(_) => failed += 1,
                 }
             }
             let message = match (locale, loaded.len(), failed) {
-                (crate::i18n::Locale::ZhCn, ok, 0) => format!("已插入 {ok} 个图片页"),
-                (crate::i18n::Locale::ZhCn, ok, bad) => {
+                (Locale::ZhCn, ok, 0) => format!("已插入 {ok} 个图片页"),
+                (Locale::ZhCn, ok, bad) => {
                     format!("已插入 {ok} 个图片页（{bad} 个文件解码失败已跳过）")
                 }
-                (crate::i18n::Locale::En, ok, 0) => format!("Inserted {ok} image page(s)"),
-                (crate::i18n::Locale::En, ok, bad) => {
+                (Locale::En, ok, 0) => format!("Inserted {ok} image page(s)"),
+                (Locale::En, ok, bad) => {
                     format!("Inserted {ok} image page(s) ({bad} failed to decode)")
                 }
             };
@@ -250,17 +255,16 @@ impl RpgApp {
             .map_or(plan_len, |&i| (i + 1).min(plan_len));
         let mut entries = Vec::with_capacity(payloads.len());
         for p in payloads {
-            let ptr_key = Arc::as_ptr(&p.raw_bytes) as *const () as usize;
+            let fp = bytes_fingerprint(Some(&p.raw_bytes));
             let ci = ColorImage::from_rgba_unmultiplied(
                 [p.preview_w as usize, p.preview_h as usize],
                 &p.preview_rgba,
             );
             let tex =
                 self.ctx
-                    .load_texture(format!("rpg_org_img_{ptr_key}"), ci, TextureOptions::LINEAR);
-            tab.inserted_img_textures.insert(ptr_key, tex);
-            let w_pt = (p.orig_w as f32 * 0.75).clamp(144.0, 1200.0);
-            let h_pt = (p.orig_h as f32 * 0.75).clamp(144.0, 1600.0);
+                    .load_texture(format!("rpg_org_img_{fp:x}"), ci, TextureOptions::LINEAR);
+            tab.cache_org_image_texture(&p.raw_bytes, tex);
+            let (w_pt, h_pt) = scale_image_page_pt(p.orig_w, p.orig_h);
             entries.push((w_pt, h_pt, p.raw_bytes));
         }
         tab.history.execute(
@@ -281,6 +285,7 @@ impl RpgApp {
             return;
         }
         let total = tab.doc.page_count();
+        let before_len = tab.overlay.page_plan().map_or(total, |p| p.len());
         let first_idx = tab.org_selected.iter().next().copied().unwrap_or(0);
         let indices: Vec<usize> = tab.org_selected.iter().copied().collect();
         if indices.is_empty() {
@@ -290,13 +295,17 @@ impl RpgApp {
             Box::new(DeletePagesCmd::new(indices, total)),
             &mut tab.overlay,
         );
-        let rem = tab
-            .overlay
-            .page_plan()
-            .map_or(total, |p| p.len())
-            .saturating_sub(1);
+        let after_len = tab.overlay.page_plan().map_or(total, |p| p.len());
+        let deleted = before_len.saturating_sub(after_len);
+        let rem = after_len.saturating_sub(1);
         tab.org_selected.clear();
         tab.org_selected.insert(first_idx.min(rem));
+        if deleted > 0 {
+            self.notify(match self.locale {
+                Locale::ZhCn => format!("已删除 {deleted} 页（Ctrl+Z 可撤销）"),
+                Locale::En => format!("Deleted {deleted} page(s) (Ctrl+Z to undo)"),
+            });
+        }
     }
 
     pub(super) fn rotate_selected_org_pages(&mut self, delta: i32) {
@@ -321,6 +330,43 @@ impl RpgApp {
             &mut tab.overlay,
         );
     }
+}
+
+/// Uniformly scale raster pixel dimensions into PDF points while strictly locking aspect ratio
+/// (minimum side >= 144 pt when feasible, bounded within 1200 × 1600 pt).
+pub(crate) fn scale_image_page_pt(orig_w: u32, orig_h: u32) -> (f32, f32) {
+    let mut w = orig_w.max(1) as f32 * 0.75;
+    let mut h = orig_h.max(1) as f32 * 0.75;
+    let up = (144.0 / w.min(h)).max(1.0);
+    w *= up;
+    h *= up;
+    let down = (1200.0 / w).min(1600.0 / h).min(1.0);
+    (w * down, h * down)
+}
+
+fn build_external_plan_entries(
+    path: &std::path::Path,
+    ext_doc: &PdfDocument,
+    range_expr: &str,
+) -> Result<Vec<PagePlanEntry>, String> {
+    let spec = PageRangeSpec::parse(range_expr, ext_doc.page_count()).map_err(|e| e.to_string())?;
+    Ok(spec
+        .pages()
+        .iter()
+        .map(|&p| {
+            let (w, h) = ext_doc
+                .page_metrics(p)
+                .map_or((595.28, 841.89), |m| (m.width_pt, m.height_pt));
+            PagePlanEntry::ExternalPdfPage {
+                source_path: path.to_path_buf(),
+                source_page: p,
+                width_pt: w,
+                height_pt: h,
+                extra_rotation: Rotation::Deg0,
+                crop_override: None,
+            }
+        })
+        .collect())
 }
 
 /// Bounded off-thread image loader & preview downscaler shared by Edit & Organizer dialogs.

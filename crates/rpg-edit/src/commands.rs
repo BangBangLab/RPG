@@ -1,10 +1,9 @@
 //! Reversible command implementations for OCR, annotations, AcroForms, and page organization.
 
+pub use crate::form_cmds::{SetFormBatchCmd, SetFormFieldCmd};
 use crate::history::EditCommand;
 use crate::overlay::DocumentOverlay;
-use rpg_model::{
-    AnnotId, Annotation, FormWidget, OcrPageResult, PageIndex, PagePlanEntry, PdfRect,
-};
+use rpg_model::{AnnotId, Annotation, OcrPageResult, PageIndex, PagePlanEntry, PdfRect};
 
 /// Command attaching an offline OCR text layer to a page.
 pub struct AttachOcrPageCmd {
@@ -78,21 +77,42 @@ impl EditCommand for AddAnnotationCmd {
     }
 }
 
+/// Operation category used for 700ms burst Undo coalescing on [`UpdateAnnotationCmd`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnotEditKind {
+    /// Inline text/contents keystroke edits.
+    Text,
+    /// Rapid color swatch changes.
+    Color,
+    /// Geometry drag/resize updates.
+    Geometry,
+    /// Non-coalescing or general property updates.
+    Other,
+}
+
 /// Command modifying an existing annotation's body, color, or geometry.
 pub struct UpdateAnnotationCmd {
     next: Annotation,
     prev: Option<(Annotation, bool)>,
+    edit_kind: AnnotEditKind,
     label: String,
 }
 
 impl UpdateAnnotationCmd {
-    /// Create a reversible annotation update command.
+    /// Create a reversible annotation update command (non-coalescing `Other` category).
     #[must_use]
     pub fn new(next: Annotation) -> Self {
+        Self::with_kind(next, AnnotEditKind::Other)
+    }
+
+    /// Create a reversible annotation update command tagged for burst Undo coalescing.
+    #[must_use]
+    pub fn with_kind(next: Annotation, edit_kind: AnnotEditKind) -> Self {
         let label = format!("Edit {} (P.{})", next.kind_name(), next.page.to_number());
         Self {
             next,
             prev: None,
+            edit_kind,
             label,
         }
     }
@@ -116,6 +136,24 @@ impl EditCommand for UpdateAnnotationCmd {
         } else {
             overlay.remove_annotation(self.next.id);
         }
+    }
+
+    fn coalesce_with(&mut self, next: &dyn EditCommand) -> bool {
+        if self.edit_kind == AnnotEditKind::Other {
+            return false;
+        }
+        if let Some(other) = next.as_any().downcast_ref::<Self>()
+            && other.next.id == self.next.id
+            && other.edit_kind == self.edit_kind
+        {
+            self.next = other.next.clone();
+            return true;
+        }
+        false
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 }
 
@@ -151,104 +189,6 @@ impl EditCommand for DeleteAnnotationCmd {
     fn undo(&mut self, overlay: &mut DocumentOverlay) {
         if let Some((a, was_mod)) = self.removed.clone() {
             overlay.restore_annotation(a, was_mod);
-        }
-    }
-}
-
-/// Command updating an interactive AcroForm widget value.
-pub struct SetFormFieldCmd {
-    next: FormWidget,
-    prev: Option<(FormWidget, bool)>,
-    label: String,
-}
-
-impl SetFormFieldCmd {
-    /// Create a reversible form field update command.
-    #[must_use]
-    pub fn new(next: FormWidget) -> Self {
-        let label = format!("Update form field `{}`", next.field_id.0);
-        Self {
-            next,
-            prev: None,
-            label,
-        }
-    }
-}
-
-impl EditCommand for SetFormFieldCmd {
-    fn label(&self) -> &str {
-        &self.label
-    }
-
-    fn apply(&mut self, overlay: &mut DocumentOverlay) {
-        let was_dirty = overlay.is_form_widget_dirty(self.next.session_key());
-        self.prev = overlay
-            .set_form_widget(self.next.clone())
-            .map(|old| (old, was_dirty));
-    }
-
-    fn undo(&mut self, overlay: &mut DocumentOverlay) {
-        if let Some((prev, was_dirty)) = self.prev.clone() {
-            overlay.restore_form_widget(prev, was_dirty);
-        }
-    }
-
-    fn coalesce_with(&mut self, next: &dyn EditCommand) -> bool {
-        if let Some(other) = next.as_any().downcast_ref::<Self>()
-            && other.next.session_key() == self.next.session_key()
-        {
-            self.next = other.next.clone();
-            return true;
-        }
-        false
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
-/// Command updating multiple related AcroForm widgets (e.g. a radio button group) as one undo step.
-pub struct SetFormBatchCmd {
-    next: Vec<FormWidget>,
-    prev: Vec<(FormWidget, bool)>,
-    label: String,
-}
-
-impl SetFormBatchCmd {
-    /// Create a single undoable command covering `widgets`.
-    #[must_use]
-    pub fn new(widgets: Vec<FormWidget>) -> Self {
-        let name = widgets
-            .first()
-            .map_or("form group", |w| w.field_id.0.as_str());
-        let label = format!("Update form field `{name}`");
-        Self {
-            next: widgets,
-            prev: Vec::new(),
-            label,
-        }
-    }
-}
-
-impl EditCommand for SetFormBatchCmd {
-    fn label(&self) -> &str {
-        &self.label
-    }
-
-    fn apply(&mut self, overlay: &mut DocumentOverlay) {
-        self.prev.clear();
-        for w in &self.next {
-            let was_dirty = overlay.is_form_widget_dirty(w.session_key());
-            if let Some(old) = overlay.set_form_widget(w.clone()) {
-                self.prev.push((old, was_dirty));
-            }
-        }
-    }
-
-    fn undo(&mut self, overlay: &mut DocumentOverlay) {
-        for (old, was_dirty) in self.prev.iter().rev() {
-            overlay.restore_form_widget(old.clone(), *was_dirty);
         }
     }
 }

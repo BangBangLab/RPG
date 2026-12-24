@@ -2,7 +2,7 @@
 //! simultaneous direct content edits, external PDF page insertions, and visual
 //! AcroForm designer fields compose accurately in one atomic `commit_save`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-
+#![allow(clippy::too_many_lines)]
 use lopdf::{Document as LopdfDoc, Object, Stream, dictionary};
 use rpg_edit::{
     AddFormFieldCmd, DeleteAnnotationCmd, DeleteFormFieldCmd, DocumentOverlay,

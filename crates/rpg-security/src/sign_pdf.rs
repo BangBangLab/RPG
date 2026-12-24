@@ -25,6 +25,8 @@ pub struct SignOptions {
     pub appearance: SignatureAppearance,
     /// Optional explicit AcroForm field name (auto-assigned when empty).
     pub field_name: String,
+    /// Optional existing unsigned `/FT /Sig` widget indirect object number to sign in-place.
+    pub existing_widget_obj: Option<u32>,
     /// Optional DocMDP certification permission level (`/P 1|2|3`).
     pub doc_mdp: Option<DocMdpPermission>,
     /// Binary DER bytes reserved in `/Contents` (defaults to 16 KiB).
@@ -37,6 +39,7 @@ impl Default for SignOptions {
             sub_filter: SignatureSubFilter::EtsiCadesDetached,
             appearance: SignatureAppearance::default(),
             field_name: String::new(),
+            existing_widget_obj: None,
             doc_mdp: None,
             placeholder_bytes: DEFAULT_SIG_PLACEHOLDER_BYTES,
         }
@@ -85,6 +88,7 @@ pub fn sign_pdf(
         display_date,
         appearance: options.appearance.clone(),
         doc_mdp: options.doc_mdp,
+        existing_widget_obj: options.existing_widget_obj,
         placeholder_bytes: options.placeholder_bytes.max(4096),
     };
     let mut prepared = build_signature_incremental_tail(doc, &spec)?;

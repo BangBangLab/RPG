@@ -71,6 +71,7 @@ pub fn render_html_string(ir: &DocumentIr) -> String {
     out
 }
 
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 fn write_block(out: &mut String, block: &IrBlock, assets: &[IrAsset]) {
     match block {
         IrBlock::Heading { level, inlines } => {

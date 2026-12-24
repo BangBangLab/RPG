@@ -2,7 +2,7 @@
 //! parallel multi-step chained pipeline, collision disambiguation, MergeAll/Export/Encrypt/Unlock/Split,
 //! continue-on-error resilience, cooperative cancellation, path-traversal guard, and CSV/JSON reports.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-
+#![allow(clippy::too_many_lines)]
 use krilla::Document;
 use krilla::color::rgb;
 use krilla::geom::Point;

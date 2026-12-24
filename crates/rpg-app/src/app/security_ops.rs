@@ -1,7 +1,7 @@
 //! Asynchronous Security Studio handlers (encrypt, unlock, sign, cert gen, CA import, verify).
 
 use super::RpgApp;
-use super::jobs::JobOutcome;
+use super::jobs::{JobOutcome, SecurityClearKind};
 use crate::chrome::security::StampCorner;
 use rpg_model::{EncryptPolicy, PageIndex, PageRect, SignatureAppearance, SignatureVerification};
 use rpg_pdf::PdfDocument;
@@ -26,7 +26,7 @@ impl RpgApp {
     }
 
     pub(super) fn encrypt_active_pdf_dialog(&mut self) {
-        if !self.interactive {
+        if !self.interactive || !self.ensure_not_busy() {
             return;
         }
         let Some(tab) = self.tabs.get(self.active_tab) else {
@@ -45,6 +45,13 @@ impl RpgApp {
             ));
             return;
         }
+        if !self.security_state.encrypt_passwords_confirmed() {
+            self.notify(self.locale.pick(
+                "两次输入的密码不一致",
+                "Password confirmation does not match",
+            ));
+            return;
+        }
         let stem = tab.title.trim_end_matches(".pdf").trim_end_matches(".PDF");
         let Some(dest) = rfd::FileDialog::new()
             .add_filter("PDF", &["pdf"])
@@ -54,9 +61,10 @@ impl RpgApp {
             return;
         };
 
+        let open_pw = Zeroizing::new(self.security_state.enc_user_password.clone());
         let policy = EncryptPolicy {
-            user_password: std::mem::take(&mut self.security_state.enc_user_password),
-            owner_password: std::mem::take(&mut self.security_state.enc_owner_password),
+            user_password: self.security_state.enc_user_password.clone(),
+            owner_password: self.security_state.enc_owner_password.clone(),
             algorithm: self.security_state.enc_algorithm,
             permissions: self.security_state.enc_permissions,
             encrypt_metadata: true,
@@ -79,7 +87,8 @@ impl RpgApp {
                         dest.display(),
                         policy.algorithm.label()
                     ),
-                    open_pdf: Some(dest),
+                    open_pdf_with_password: Some((dest, open_pw)),
+                    clear_security_passwords: Some(SecurityClearKind::Encrypt),
                     ..JobOutcome::default()
                 },
                 Err(err) => JobOutcome {
@@ -93,7 +102,7 @@ impl RpgApp {
     }
 
     pub(super) fn decrypt_active_pdf_dialog(&mut self) {
-        if !self.interactive {
+        if !self.interactive || !self.ensure_not_busy() {
             return;
         }
         let Some(tab) = self.tabs.get(self.active_tab) else {
@@ -115,9 +124,7 @@ impl RpgApp {
             return;
         };
 
-        let owner_pw = Zeroizing::new(std::mem::take(
-            &mut self.security_state.unlock_owner_password,
-        ));
+        let owner_pw = Zeroizing::new(self.security_state.unlock_owner_password.clone());
         let doc = Arc::clone(&tab.doc);
         let locale = self.locale;
         let label = locale
@@ -132,6 +139,7 @@ impl RpgApp {
                         dest.display()
                     ),
                     open_pdf: Some(dest),
+                    clear_security_passwords: Some(SecurityClearKind::Decrypt),
                     ..JobOutcome::default()
                 },
                 Err(err) => JobOutcome {
@@ -145,7 +153,7 @@ impl RpgApp {
     }
 
     pub(super) fn sign_active_pdf_dialog(&mut self) {
-        if !self.interactive {
+        if !self.interactive || !self.ensure_not_busy() {
             return;
         }
         let Some(tab) = self.tabs.get(self.active_tab) else {
@@ -178,15 +186,8 @@ impl RpgApp {
             return;
         };
 
-        let page_num: u32 = self
-            .security_state
-            .stamp_page_input
-            .trim()
-            .parse()
-            .unwrap_or(1);
-        let max_p = tab.doc.page_count().saturating_sub(1) as u32;
-        let page = PageIndex(page_num.saturating_sub(1).min(max_p));
-        let rect = compute_stamp_rect(&tab.doc, page, self.security_state.stamp_corner);
+        let (page, rect, field_name, existing_widget_obj) =
+            resolve_sign_target(tab, &self.security_state);
 
         let appearance = SignatureAppearance {
             visible: self.security_state.visible_stamp,
@@ -199,10 +200,12 @@ impl RpgApp {
         let opts = SignOptions {
             sub_filter: self.security_state.sub_filter.clone(),
             appearance,
+            field_name,
+            existing_widget_obj,
             doc_mdp: self.security_state.doc_mdp,
             ..SignOptions::default()
         };
-        let p12_pw = Zeroizing::new(std::mem::take(&mut self.security_state.p12_password));
+        let p12_pw = Zeroizing::new(self.security_state.p12_password.clone());
         let doc = Arc::clone(&tab.doc);
         let locale = self.locale;
         let label = locale
@@ -221,6 +224,7 @@ impl RpgApp {
                         id.signer_display_name()
                     ),
                     open_pdf: Some(dest),
+                    clear_security_passwords: Some(SecurityClearKind::Sign),
                     ..JobOutcome::default()
                 },
                 Err(err) => JobOutcome {
@@ -234,11 +238,18 @@ impl RpgApp {
     }
 
     pub(super) fn generate_self_signed_cert_dialog(&mut self) {
-        if !self.interactive {
+        if !self.interactive || !self.ensure_not_busy() {
             return;
         }
         let cn = self.security_state.gen_cn.trim().to_owned();
         if cn.is_empty() {
+            return;
+        }
+        if !self.security_state.cert_gen_password_confirmed() {
+            self.notify(self.locale.pick(
+                "两次输入的证书保护密码不一致",
+                "Certificate passphrase confirmation does not match",
+            ));
             return;
         }
         let Some(dest) = rfd::FileDialog::new()
@@ -256,7 +267,7 @@ impl RpgApp {
             validity_days: 365,
             algorithm: self.security_state.gen_algo,
         };
-        let pw = Zeroizing::new(std::mem::take(&mut self.security_state.gen_password));
+        let pw = Zeroizing::new(self.security_state.gen_password.clone());
         let locale = self.locale;
         let label = locale
             .pick(
@@ -278,6 +289,7 @@ impl RpgApp {
                         id.signer_display_name()
                     ),
                     set_p12_path: Some(dest),
+                    clear_security_passwords: Some(SecurityClearKind::CertGen),
                     ..JobOutcome::default()
                 },
                 Err(err) => JobOutcome {
@@ -406,6 +418,28 @@ fn write_private_key_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Resu
     file.write_all(bytes)
 }
 
+fn resolve_sign_target(
+    tab: &crate::tab::DocumentTab,
+    state: &crate::chrome::SecurityState,
+) -> (PageIndex, PageRect, String, Option<u32>) {
+    if let Some(target) = state.selected_sig_field.as_deref()
+        && let Some(w) = tab.overlay.form_widgets().find(|w| {
+            matches!(
+                w.kind,
+                rpg_model::FormFieldKind::SignaturePlaceholder { signed: false }
+            ) && w.field_id.0 == target
+        })
+    {
+        let existing_obj = (!w.is_new() && w.widget_obj_num != 0).then_some(w.widget_obj_num);
+        return (w.page, w.rect, w.field_id.0.clone(), existing_obj);
+    }
+    let page_num: u32 = state.stamp_page_input.trim().parse().unwrap_or(1);
+    let max_p = tab.doc.page_count().saturating_sub(1) as u32;
+    let p = PageIndex(page_num.saturating_sub(1).min(max_p));
+    let r = compute_stamp_rect(&tab.doc, p, state.stamp_corner);
+    (p, r, String::new(), None)
+}
+
 fn compute_stamp_rect(doc: &PdfDocument, page: PageIndex, corner: StampCorner) -> PageRect {
     let (pw, ph) = doc
         .page_metrics(page)
@@ -427,6 +461,7 @@ fn compute_stamp_rect(doc: &PdfDocument, page: PageIndex, corner: StampCorner) -
             let x0 = (pw - w - margin).max(12.0);
             PageRect::new(x0, margin, x0 + w, margin + h)
         }
+        StampCorner::TopLeft => PageRect::new(margin, margin, margin + w, margin + h),
     }
 }
 

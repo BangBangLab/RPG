@@ -1,7 +1,7 @@
 //! Milestone 6 CLI end-to-end tests: `inspect-blocks`, `edit-content`,
 //! `design-form`, and `organize --insert-pdf / --replace-pdf / --insert-image`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-
+#![allow(clippy::too_many_lines)]
 use image::{ImageFormat, Rgb, RgbImage};
 use lopdf::{Document as LopdfDoc, Object, Stream, dictionary};
 use rpg_io::OpenPolicy;

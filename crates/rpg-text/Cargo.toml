@@ -18,6 +18,7 @@ lru.workspace = true
 memchr.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
+rpg-io.workspace = true
 rpg-model.workspace = true
 rpg-pdf.workspace = true
 thiserror.workspace = true

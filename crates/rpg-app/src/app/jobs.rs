@@ -6,6 +6,7 @@ use rpg_pdf::PdfDocument;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak, mpsc};
+use zeroize::Zeroizing;
 
 /// Decoded & downscaled image payload delivered asynchronously from a background worker.
 pub(crate) struct LoadedImagePayload {
@@ -17,18 +18,46 @@ pub(crate) struct LoadedImagePayload {
     pub preview_rgba: Vec<u8>,
 }
 
+/// Reloaded PDF payload delivered after an in-place save or manual disk reload.
+pub(crate) struct ReloadedDocOutcome {
+    pub doc_weak: Weak<PdfDocument>,
+    pub saved_rev: DocRevision,
+    pub path: PathBuf,
+    pub new_doc: Arc<PdfDocument>,
+    pub preloaded_forms: Vec<rpg_model::FormWidget>,
+    pub saved_stamp: Option<rpg_io::FileStamp>,
+    pub force_reload: bool,
+}
+
+/// Which Security Studio password buffers should be wiped ONLY after a worker succeeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SecurityClearKind {
+    Encrypt,
+    Decrypt,
+    Sign,
+    CertGen,
+}
+
 /// Completion payload sent from a background file/conversion worker back to the UI shell.
 #[derive(Default)]
 pub(crate) struct JobOutcome {
     pub message: String,
+    pub is_save_job: bool,
     pub open_pdf: Option<PathBuf>,
+    pub open_pdf_with_password: Option<(PathBuf, Zeroizing<String>)>,
     pub set_p12_path: Option<PathBuf>,
+    pub clear_security_passwords: Option<SecurityClearKind>,
     pub clear_dirty: Option<(Weak<PdfDocument>, DocRevision)>,
     pub clear_redactions: Option<(Weak<PdfDocument>, DocRevision)>,
-    pub pdfa_audit: Option<PdfAAuditReport>,
-    pub diff_report: Option<DiffReport>,
+    pub reloaded_doc: Option<ReloadedDocOutcome>,
+    pub external_conflict: Option<Weak<PdfDocument>>,
+    pub print_temp_cleanup: Option<PathBuf>,
+    pub pdfa_audit: Option<(u64, PdfAAuditReport)>,
+    pub pdfa_exported: Option<(u64, PathBuf)>,
+    pub diff_report: Option<(u64, u64, Arc<DiffReport>)>,
     pub diff_doc_loaded: Option<(bool, String, PathBuf, Arc<PdfDocument>)>,
-    pub external_pdf_loaded: Option<(PathBuf, Arc<PdfDocument>)>,
+    pub external_pdf_loaded: Option<(u64, PathBuf, Arc<PdfDocument>)>,
+    pub external_pdf_error: Option<(u64, String)>,
     pub edit_image_loaded: Option<(Weak<PdfDocument>, bool, LoadedImagePayload)>,
     pub org_images_loaded: Option<(Weak<PdfDocument>, Vec<LoadedImagePayload>)>,
 }

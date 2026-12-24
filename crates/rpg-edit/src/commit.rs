@@ -122,9 +122,7 @@ impl DocumentOverlay {
             return Err(EditError::NothingToSave);
         }
         let (report, stamp) = apply_redactions(doc, &specs, destination, expected_stamp)?;
-        self.annotations.retain(|_, a| !a.is_redaction());
-        self.modified_annot_ids
-            .retain(|id| self.annotations.contains_key(id));
+        self.remove_all_redactions();
         self.recompute_dirty();
         Ok((report, stamp))
     }
@@ -342,6 +340,7 @@ impl DocumentOverlay {
             .collect()
     }
 
+    #[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
     fn remap_forms(
         &self,
         old_doc: &PdfDocument,

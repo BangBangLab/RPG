@@ -62,6 +62,7 @@ pub(crate) struct StepExecCtx<'a> {
     pub token: &'a JobToken,
 }
 
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 fn run_steps_inner(ctx: &StepExecCtx<'_>) -> Result<(Vec<PathBuf>, usize, String), BatchError> {
     let tmp_dir = tempfile::tempdir()?;
     let mut current_pdf = ctx.input.path.clone();

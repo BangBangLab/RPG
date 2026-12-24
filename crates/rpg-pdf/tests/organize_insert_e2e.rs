@@ -2,7 +2,7 @@
 //! Page Insertion, In-Place Page Replacement, Image-Page Insertion, and Combined
 //! Session Commit (text edit + external PDF insert + form design in one atomic save!).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-
+#![allow(clippy::too_many_lines)]
 use image::{ImageFormat, Rgb, RgbImage};
 use lopdf::{Document as LopdfDoc, Object, Stream, dictionary};
 use rpg_io::OpenPolicy;

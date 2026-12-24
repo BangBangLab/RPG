@@ -1,27 +1,34 @@
-//! `hayro_interpret::Device` collector capturing styled glyphs (including `3 Tr`
-//! invisible OCR text), vector rules, and bounded embedded raster images.
+//! `hayro_interpret::Device` collector capturing styled glyphs aligned with
+//! `StreamTextOpMeta` PDF `/Resources /Font` metadata (family, weight, italic,
+//! base font, `Tc`, `Ts`, `3 Tr` OCR flag), vector rules, and bounded embedded images.
 
+use super::collector_util::{
+    compute_glyph_geom, decode_image_to_rgb, emit_char_glyphs, update_bbox,
+};
 use super::{ExtractedImage, PageRule, SpanStyle};
 use hayro_cmap::{BfString, WritingMode};
 use hayro_interpret::font::{Glyph, GlyphRun, OutlineGlyph};
 use hayro_interpret::{
-    BlendMode, ClipPath, Device, DrawMode, DrawProps, Image, ImageData, ImageDrawProps, LumaData,
-    Paint, SoftMask,
+    BlendMode, ClipPath, Device, DrawMode, DrawProps, Image, ImageDrawProps, Paint, SoftMask,
 };
 use kurbo::{BezPath, PathEl, Point};
-use rpg_model::{PageRect, WritingDirection};
+use rpg_model::{PageRect, TextFontFamily, WritingDirection};
+use rpg_pdf::StreamTextOpMeta;
 use std::collections::HashMap;
 
 /// Maximum number of embedded raster images extracted per page.
 const MAX_IMAGES_PER_PAGE: usize = 32;
 /// Maximum raw RGB byte budget per page for extracted images (16 MiB).
 const MAX_PAGE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum structured glyphs collected per page (malformed PDF DoS guard).
+const MAX_PAGE_GLYPHS: usize = 200_000;
 
 #[derive(Clone, Copy)]
 pub(super) struct CachedFontFlags {
+    pub family: TextFontFamily,
+    pub weight: u16,
     pub bold: bool,
     pub italic: bool,
-    pub monospace: bool,
 }
 
 pub(super) struct StyledGlyph {
@@ -34,7 +41,7 @@ pub(super) struct StyledGlyph {
     pub rotation_deg: u16,
 }
 
-pub(super) struct StructuredCollector {
+pub(super) struct StructuredCollector<'m> {
     pub page_bounds: PageRect,
     pub extract_images: bool,
     pub max_pixels: u64,
@@ -45,9 +52,10 @@ pub(super) struct StructuredCollector {
     pub has_images: bool,
     pub image_area: f32,
     pub font_style_cache: HashMap<u128, CachedFontFlags>,
+    pub op_metas: &'m [StreamTextOpMeta],
 }
 
-impl StructuredCollector {
+impl StructuredCollector<'_> {
     fn font_flags_for(&mut self, glyph: &OutlineGlyph) -> CachedFontFlags {
         let key = glyph.identifier().font_key();
         if let Some(&cached) = self.font_style_cache.get(&key) {
@@ -59,7 +67,8 @@ impl StructuredCollector {
                 .as_deref()
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let bold = fd.weight.is_some_and(|w| w >= 600)
+            let weight = fd.weight.unwrap_or(400).clamp(100, 900) as u16;
+            let bold = weight >= 600
                 || lower.contains("bold")
                 || lower.contains("black")
                 || lower.contains("heavy")
@@ -71,20 +80,80 @@ impl StructuredCollector {
                 || lower.contains("courier")
                 || lower.contains("consolas")
                 || lower.contains("code");
+            let family = if monospace {
+                TextFontFamily::Mono
+            } else if lower.contains("serif")
+                || lower.contains("times")
+                || lower.contains("song")
+                || lower.contains("simsun")
+                || lower.contains("garamond")
+                || lower.contains("georgia")
+                || lower.contains("ming")
+            {
+                TextFontFamily::Serif
+            } else {
+                TextFontFamily::Sans
+            };
             CachedFontFlags {
+                family,
+                weight: if bold && weight < 600 { 700 } else { weight },
                 bold,
                 italic,
-                monospace,
             }
         } else {
             CachedFontFlags {
+                family: TextFontFamily::Sans,
+                weight: 400,
                 bold: false,
                 italic: false,
-                monospace: false,
             }
         };
         self.font_style_cache.insert(key, flags);
         flags
+    }
+
+    fn match_stream_meta(
+        &mut self,
+        glyph_rect: PageRect,
+        baseline_y: f32,
+        font_size_pt: f32,
+        invisible_draw: bool,
+    ) -> Option<&StreamTextOpMeta> {
+        let tol_y = (font_size_pt * 0.65).max(4.0);
+        let gx = (glyph_rect.x0 + glyph_rect.x1) * 0.5;
+        // `self.op_metas` is sorted by `(is_invisible_ocr, baseline_pt.y)`, narrowing search
+        // strictly to the single baseline band in O(log M + ops_on_line).
+        let lo = self.op_metas.partition_point(|m| {
+            (m.is_invisible_ocr, m.baseline_pt.y) < (invisible_draw, baseline_y - tol_y)
+        });
+        let mut best: Option<(u8, f32, usize)> = None;
+        for (offset, m) in self.op_metas[lo..].iter().enumerate() {
+            if m.is_invisible_ocr != invisible_draw || m.baseline_pt.y > baseline_y + tol_y {
+                break;
+            }
+            let dy = (m.baseline_pt.y - baseline_y).abs();
+            if (m.font_size_pt - font_size_pt).abs() > font_size_pt.max(m.font_size_pt) * 0.55 {
+                continue;
+            }
+            let (tier, score) = if gx >= m.rect.x0 - 1.5 && gx <= m.rect.x1 + 1.5 {
+                (0u8, dy * 6.0 + (gx - m.rect.x0).max(0.0) * 0.05)
+            } else {
+                let dx = if gx < m.rect.x0 {
+                    m.rect.x0 - gx
+                } else {
+                    gx - m.rect.x1
+                };
+                if dx > (font_size_pt * 8.0).max(60.0) {
+                    continue;
+                }
+                (1u8, dy * 4.0 + dx)
+            };
+            if best.is_none_or(|(bt, bs, _)| (tier, score) < (bt, bs)) {
+                best = Some((tier, score, lo + offset));
+            }
+        }
+        let idx = best.map(|(_, _, i)| i)?;
+        self.op_metas.get(idx)
     }
 
     fn record_rule(&mut self, rect: PageRect) {
@@ -130,9 +199,55 @@ impl StructuredCollector {
             ));
         }
     }
+
+    fn build_glyph_style(
+        &mut self,
+        flags: CachedFontFlags,
+        stroke_bold: bool,
+        invisible_draw: bool,
+        color_rgb: [u8; 3],
+        geom: &super::collector_util::GlyphGeom,
+    ) -> SpanStyle {
+        let meta = self.match_stream_meta(
+            geom.rect,
+            geom.baseline_y,
+            geom.font_size_pt,
+            invisible_draw,
+        );
+        let family = meta.map_or(flags.family, |m| {
+            if !m.font.base_font.is_empty() || m.font.family != TextFontFamily::Sans {
+                m.font.family
+            } else {
+                flags.family
+            }
+        });
+        let weight = meta.map_or(flags.weight, |m| m.font.weight.max(flags.weight));
+        let bold = weight >= 600 || flags.bold || stroke_bold;
+        let italic = flags.italic || meta.is_some_and(|m| m.font.italic);
+        let source_font_key = meta
+            .filter(|m| !m.font.from_form_xobject && !m.font.resource_key.is_empty())
+            .map(|m| m.font.resource_key.clone());
+        let source_base_font = meta
+            .filter(|m| !m.font.base_font.is_empty())
+            .map(|m| m.font.base_font.clone());
+        SpanStyle {
+            family,
+            weight: if bold && weight < 600 { 700 } else { weight },
+            bold,
+            italic,
+            monospace: family == TextFontFamily::Mono,
+            font_size_pt: geom.font_size_pt,
+            color_rgb,
+            source_font_key,
+            source_base_font,
+            char_spacing_pt: meta.map_or(0.0, |m| m.char_spacing_pt),
+            baseline_shift_pt: meta.map_or(0.0, |m| m.baseline_shift_pt),
+            is_invisible_ocr: invisible_draw || meta.is_some_and(|m| m.is_invisible_ocr),
+        }
+    }
 }
 
-impl Device<'_> for StructuredCollector {
+impl Device<'_> for StructuredCollector<'_> {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'_>, draw_mode: &DrawMode) {
         if matches!(draw_mode, DrawMode::Invisible) || self.rules.len() >= 2048 {
             return;
@@ -203,8 +318,8 @@ impl Device<'_> for StructuredCollector {
         props: DrawProps<'_>,
         draw_mode: &DrawMode,
     ) {
-        // Keep `DrawMode::Invisible` (`3 Tr`) so searchable OCR layers are extracted!
-        let color_rgb = if matches!(draw_mode, DrawMode::Invisible) {
+        let invisible_draw = matches!(draw_mode, DrawMode::Invisible);
+        let color_rgb = if invisible_draw {
             [0, 0, 0]
         } else {
             match &props.paint {
@@ -222,15 +337,18 @@ impl Device<'_> for StructuredCollector {
         };
 
         for positioned in glyph_run.glyphs() {
+            if self.glyphs.len() >= MAX_PAGE_GLYPHS {
+                break;
+            }
             let text_str = match positioned.as_unicode() {
                 Some(BfString::Char(c)) => c.to_string(),
                 Some(BfString::String(s)) => s,
                 None => continue,
             };
-            if text_str.is_empty() || text_str.chars().all(char::is_control) {
+            let chars: Vec<char> = text_str.chars().filter(|c| !c.is_control()).collect();
+            if chars.is_empty() {
                 continue;
             }
-
             let (advance_units, font_flags) = match &**positioned {
                 Glyph::Outline(g) => (
                     g.advance_width().unwrap_or(600.0).clamp(120.0, 2000.0),
@@ -239,78 +357,23 @@ impl Device<'_> for StructuredCollector {
                 Glyph::Type3(g) => (
                     g.advance_width().unwrap_or(600.0).clamp(120.0, 2000.0),
                     CachedFontFlags {
+                        family: TextFontFamily::Sans,
+                        weight: 400,
                         bold: false,
                         italic: false,
-                        monospace: false,
                     },
                 ),
             };
-
-            let combined = props.transform * positioned.transform();
-            let p_bl = combined * Point::new(0.0, 0.0);
-            let p_br = combined * Point::new(f64::from(advance_units), 0.0);
-            let p_tl = combined * Point::new(0.0, 880.0);
-            let p_tr = combined * Point::new(f64::from(advance_units), 880.0);
-            let p_desc = combined * Point::new(0.0, -180.0);
-            let xs = [p_bl.x, p_br.x, p_tl.x, p_tr.x, p_desc.x];
-            let ys = [p_bl.y, p_br.y, p_tl.y, p_tr.y, p_desc.y];
-            if !xs.iter().chain(ys.iter()).all(|v| v.is_finite()) {
+            let Some(geom) = compute_glyph_geom(
+                props.transform * positioned.transform(),
+                advance_units,
+                base_dir,
+            ) else {
                 continue;
-            }
-            let x0 = xs.iter().copied().fold(f64::INFINITY, f64::min) as f32;
-            let x1 = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max) as f32;
-            let y0 = ys.iter().copied().fold(f64::INFINITY, f64::min) as f32;
-            let y1 = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max) as f32;
-            let font_size_pt =
-                ((p_tl.x - p_bl.x).hypot(p_tl.y - p_bl.y) as f32 / 0.88).clamp(2.0, 512.0);
-            let adv_dx = p_br.x - p_bl.x;
-            let adv_dy = p_br.y - p_bl.y;
-            let (direction, rotation_deg) = if base_dir == WritingDirection::Vertical {
-                (WritingDirection::Vertical, 90u16)
-            } else if adv_dy.abs() > adv_dx.abs() {
-                (
-                    WritingDirection::Vertical,
-                    if adv_dy >= 0.0 { 90u16 } else { 270u16 },
-                )
-            } else if adv_dx < 0.0 {
-                (WritingDirection::Horizontal, 180u16)
-            } else {
-                (WritingDirection::Horizontal, 0u16)
             };
-
-            let style = SpanStyle {
-                bold: font_flags.bold || stroke_bold,
-                italic: font_flags.italic,
-                monospace: font_flags.monospace,
-                font_size_pt,
-                color_rgb,
-            };
-
-            let chars: Vec<char> = text_str.chars().filter(|c| !c.is_control()).collect();
-            let count = chars.len();
-            if count == 0 {
-                continue;
-            }
-            let step_w = (x1 - x0).max(0.5) / count as f32;
-            let step_h = (y1 - y0).max(0.5) / count as f32;
-            for (idx, ch) in chars.into_iter().enumerate() {
-                let rect = if direction == WritingDirection::Vertical {
-                    let cy0 = y0 + step_h * idx as f32;
-                    PageRect::new(x0, cy0, x1, cy0 + step_h)
-                } else {
-                    let cx0 = x0 + step_w * idx as f32;
-                    PageRect::new(cx0, y0, cx0 + step_w, y1)
-                };
-                self.glyphs.push(StyledGlyph {
-                    ch,
-                    rect,
-                    baseline_x: p_bl.x as f32,
-                    baseline_y: p_bl.y as f32,
-                    style,
-                    direction,
-                    rotation_deg,
-                });
-            }
+            let style =
+                self.build_glyph_style(font_flags, stroke_bold, invisible_draw, color_rgb, &geom);
+            emit_char_glyphs(&mut self.glyphs, &chars, geom, style);
         }
     }
 
@@ -357,7 +420,6 @@ impl Device<'_> for StructuredCollector {
             return;
         }
 
-        // Pre-validate declared dimensions BEFORE decoding to block raster decompression bombs.
         let declared_pixels = u64::from(iw).saturating_mul(u64::from(ih));
         let declared_rgb_bytes = (declared_pixels as usize).saturating_mul(3);
         let remaining_bytes = MAX_PAGE_IMAGE_BYTES.saturating_sub(self.image_bytes_used);
@@ -398,52 +460,4 @@ impl Device<'_> for StructuredCollector {
 
     fn pop_clip(&mut self) {}
     fn pop_transparency_group(&mut self) {}
-}
-
-fn update_bbox(p: Point, min_x: &mut f64, min_y: &mut f64, max_x: &mut f64, max_y: &mut f64) {
-    if p.x.is_finite() && p.y.is_finite() {
-        *min_x = min_x.min(p.x);
-        *min_y = min_y.min(p.y);
-        *max_x = max_x.max(p.x);
-        *max_y = max_y.max(p.y);
-    }
-}
-
-fn decode_image_to_rgb(img: ImageData, alpha: Option<LumaData>) -> Vec<u8> {
-    let pixel_count = (img.width() as usize).saturating_mul(img.height() as usize);
-    let alpha_buf = alpha.filter(|a| a.data.len() == pixel_count);
-    let mut rgb = Vec::with_capacity(pixel_count.saturating_mul(3));
-
-    match img {
-        ImageData::Rgb(data) => {
-            for (idx, px) in data.data.as_chunks::<3>().0.iter().enumerate() {
-                let a = alpha_buf
-                    .as_ref()
-                    .map_or(255u16, |ab| u16::from(ab.data[idx]));
-                if a == 255 {
-                    rgb.extend_from_slice(px);
-                } else {
-                    let inv = 255u16.saturating_sub(a);
-                    rgb.push(((u16::from(px[0]) * a + 255 * inv) / 255) as u8);
-                    rgb.push(((u16::from(px[1]) * a + 255 * inv) / 255) as u8);
-                    rgb.push(((u16::from(px[2]) * a + 255 * inv) / 255) as u8);
-                }
-            }
-        }
-        ImageData::Luma(data) => {
-            for (idx, &v) in data.data.iter().enumerate() {
-                let a = alpha_buf
-                    .as_ref()
-                    .map_or(255u16, |ab| u16::from(ab.data[idx]));
-                let c = if a == 255 {
-                    v
-                } else {
-                    let inv = 255u16.saturating_sub(a);
-                    ((u16::from(v) * a + 255 * inv) / 255) as u8
-                };
-                rgb.extend_from_slice(&[c, c, c]);
-            }
-        }
-    }
-    rgb
 }

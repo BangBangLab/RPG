@@ -2,7 +2,7 @@
 //! (in-place text replacement with zero ghost text, subsetted CJK + Latin Unicode Type0
 //! font embedding, rotated 90°/180°/270° pages, and RGB/RGBA image manipulation).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-
+#![allow(clippy::too_many_lines)]
 use image::{ImageFormat, Rgba, RgbaImage};
 use lopdf::{Document as LopdfDoc, Object, Stream, dictionary};
 use rpg_io::{FontRole, OpenPolicy, shared_font_ref};
@@ -126,13 +126,13 @@ fn direct_text_replacement_strips_ghost_text_and_embeds_compact_cjk_latin() {
     heading.style.bold = true;
     heading.style.color = AnnotColor::rgba(20, 72, 180, 255);
 
-    let added = EditableTextBlock {
-        id: ContentEditId(9999),
-        page: PageIndex(0),
-        rect: PageRect::new(72.0, 220.0, 420.0, 290.0),
-        orig_rect: None,
-        text: "Added multilingual paragraph: 纯Rust PDF编辑引擎支持自动换行与子集嵌入。".to_owned(),
-        style: TextBlockStyle {
+    let added = EditableTextBlock::new_plain(
+        ContentEditId(9999),
+        PageIndex(0),
+        PageRect::new(72.0, 220.0, 420.0, 290.0),
+        None,
+        "Added multilingual paragraph: 纯Rust PDF编辑引擎支持自动换行与子集嵌入。",
+        TextBlockStyle {
             family: TextFontFamily::Sans,
             font_size_pt: 13.0,
             bold: false,
@@ -141,8 +141,7 @@ fn direct_text_replacement_strips_ghost_text_and_embeds_compact_cjk_latin() {
             align: TextAlign::Center,
             line_height_ratio: 1.3,
         },
-        deleted: false,
-    };
+    );
 
     let edits = PageContentEdits {
         text_blocks: vec![heading, added],
@@ -289,15 +288,14 @@ fn direct_text_edit_preserves_upright_coordinates_on_rotated_pages() {
         std::fs::write(&src_path, make_sample_pdf(rot)).unwrap();
 
         let doc = PdfDocument::open(&src_path, "", OpenPolicy::Auto, &limits).unwrap();
-        let added = EditableTextBlock {
-            id: ContentEditId(500 + rot as u64),
-            page: PageIndex(0),
-            rect: PageRect::new(60.0, 80.0, 320.0, 130.0),
-            orig_rect: None,
-            text: format!("Rotated {rot} deg text"),
-            style: TextBlockStyle::default(),
-            deleted: false,
-        };
+        let added = EditableTextBlock::new_plain(
+            ContentEditId(500 + rot as u64),
+            PageIndex(0),
+            PageRect::new(60.0, 80.0, 320.0, 130.0),
+            None,
+            format!("Rotated {rot} deg text"),
+            TextBlockStyle::default(),
+        );
         apply_content_edits(
             &doc,
             &PageContentEdits {
@@ -338,15 +336,14 @@ fn two_pass_multi_save_edits_preserve_prior_subset_fonts_and_images() {
 
     // Pass 1: Add Chinese+English text A and Red image A.
     let edit1 = PageContentEdits {
-        text_blocks: vec![EditableTextBlock {
-            id: ContentEditId(1001),
-            page: PageIndex(0),
-            rect: PageRect::new(72.0, 200.0, 420.0, 240.0),
-            orig_rect: None,
-            text: "FirstPass 第一轮保存".to_owned(),
-            style: TextBlockStyle::default(),
-            deleted: false,
-        }],
+        text_blocks: vec![EditableTextBlock::new_plain(
+            ContentEditId(1001),
+            PageIndex(0),
+            PageRect::new(72.0, 200.0, 420.0, 240.0),
+            None,
+            "FirstPass 第一轮保存",
+            TextBlockStyle::default(),
+        )],
         images: vec![EditableImage {
             id: ContentEditId(1002),
             page: PageIndex(0),
@@ -364,15 +361,14 @@ fn two_pass_multi_save_edits_preserve_prior_subset_fonts_and_images() {
     // Pass 2: Reopen Save 1 and add DIFFERENT Chinese+English text B and Green image B.
     let doc1 = PdfDocument::open(&save1_path, "", OpenPolicy::Auto, &limits).unwrap();
     let edit2 = PageContentEdits {
-        text_blocks: vec![EditableTextBlock {
-            id: ContentEditId(2001),
-            page: PageIndex(0),
-            rect: PageRect::new(72.0, 260.0, 420.0, 300.0),
-            orig_rect: None,
-            text: "SecondPass 第二轮新增".to_owned(),
-            style: TextBlockStyle::default(),
-            deleted: false,
-        }],
+        text_blocks: vec![EditableTextBlock::new_plain(
+            ContentEditId(2001),
+            PageIndex(0),
+            PageRect::new(72.0, 260.0, 420.0, 300.0),
+            None,
+            "SecondPass 第二轮新增",
+            TextBlockStyle::default(),
+        )],
         images: vec![EditableImage {
             id: ContentEditId(2002),
             page: PageIndex(0),

@@ -91,6 +91,7 @@ pub(crate) fn cmd_pdfa_audit(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub(crate) fn cmd_pdfa_export(args: &[String]) -> Result<()> {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;

@@ -61,7 +61,7 @@ impl SharedResources {
                 {
                     let store = match trust_dir {
                         Some(dir) => TrustStore::load_from_dir(dir)?,
-                        None => TrustStore::empty(),
+                        None => TrustStore::load_default(),
                     };
                     trust_stores.insert(trust_dir.clone(), Arc::new(store));
                 }
@@ -125,28 +125,7 @@ pub(crate) fn plan_all_outputs(
     out_dir: &Path,
     recipe: &BatchRecipe,
 ) -> Result<Vec<PlannedOutputs>, BatchError> {
-    let mut produces_file = false;
-    let mut final_ext = "pdf";
-    let mut split_count: Option<usize> = None;
-
-    for step in &recipe.steps {
-        match step {
-            BatchStep::AuditPdfA { .. } | BatchStep::VerifySignatures { .. } => {}
-            BatchStep::Export { format, .. } => {
-                produces_file = true;
-                final_ext = format.extension();
-            }
-            BatchStep::Split { ranges } => {
-                produces_file = true;
-                split_count = Some(ranges.len().max(1));
-            }
-            _ => {
-                produces_file = true;
-                final_ext = "pdf";
-            }
-        }
-    }
-
+    let (produces_file, final_ext, split_count) = infer_recipe_output_kind(recipe);
     let mut claimed: HashSet<PathBuf> = HashSet::new();
     let mut claimed_stems: HashSet<(PathBuf, String)> = HashSet::new();
     let mut planned = Vec::with_capacity(discovered.len());
@@ -165,30 +144,16 @@ pub(crate) fn plan_all_outputs(
         };
 
         if let Some(n_parts) = split_count {
-            let mut split_stem = base_stem.clone();
-            if !claimed_stems.insert((target_sub.clone(), split_stem.clone())) {
-                split_stem = format!("{base_stem}_{:04}", idx + 1);
-                claimed_stems.insert((target_sub.clone(), split_stem.clone()));
-            }
-            let mut preview = Vec::with_capacity(n_parts);
-            for part_idx in 0..n_parts {
-                let cand = target_sub.join(format!("{split_stem}-{:03}.pdf", part_idx + 1));
-                if paths_refer_to_same_file(&input.path, &cand) {
-                    return Err(BatchError::UnsafePath(format!(
-                        "split output {} would overwrite input file",
-                        cand.display()
-                    )));
-                }
-                preview.push(cand);
-            }
-            planned.push(PlannedOutputs {
-                primary: None,
-                split_stem,
-                preview_paths: preview,
-            });
+            planned.push(plan_split_output(
+                input,
+                idx,
+                &base_stem,
+                &target_sub,
+                n_parts,
+                &mut claimed_stems,
+            )?);
             continue;
         }
-
         if !produces_file {
             planned.push(PlannedOutputs {
                 primary: None,
@@ -206,14 +171,12 @@ pub(crate) fn plan_all_outputs(
             final_ext,
             recipe.mirror_subdirs,
         )?;
-        // Deterministically disambiguate filename collisions across subdirectories or formats!
         if !claimed.insert(dst.clone()) {
-            let fallback_tpl = "{stem}_{index}.{ext}";
             dst = compute_output_path(
                 out_dir,
                 input,
                 idx,
-                fallback_tpl,
+                "{stem}_{index}.{ext}",
                 final_ext,
                 recipe.mirror_subdirs,
             )?;
@@ -227,4 +190,59 @@ pub(crate) fn plan_all_outputs(
     }
 
     Ok(planned)
+}
+
+fn infer_recipe_output_kind(recipe: &BatchRecipe) -> (bool, &'static str, Option<usize>) {
+    let mut produces_file = false;
+    let mut final_ext = "pdf";
+    let mut split_count: Option<usize> = None;
+    for step in &recipe.steps {
+        match step {
+            BatchStep::AuditPdfA { .. } | BatchStep::VerifySignatures { .. } => {}
+            BatchStep::Export { format, .. } => {
+                produces_file = true;
+                final_ext = format.extension();
+            }
+            BatchStep::Split { ranges } => {
+                produces_file = true;
+                split_count = Some(ranges.len().max(1));
+            }
+            _ => {
+                produces_file = true;
+                final_ext = "pdf";
+            }
+        }
+    }
+    (produces_file, final_ext, split_count)
+}
+
+fn plan_split_output(
+    input: &DiscoveredInput,
+    idx: usize,
+    base_stem: &str,
+    target_sub: &Path,
+    n_parts: usize,
+    claimed_stems: &mut HashSet<(PathBuf, String)>,
+) -> Result<PlannedOutputs, BatchError> {
+    let mut split_stem = base_stem.to_owned();
+    if !claimed_stems.insert((target_sub.to_path_buf(), split_stem.clone())) {
+        split_stem = format!("{base_stem}_{:04}", idx + 1);
+        claimed_stems.insert((target_sub.to_path_buf(), split_stem.clone()));
+    }
+    let mut preview = Vec::with_capacity(n_parts);
+    for part_idx in 0..n_parts {
+        let cand = target_sub.join(format!("{split_stem}-{:03}.pdf", part_idx + 1));
+        if paths_refer_to_same_file(&input.path, &cand) {
+            return Err(BatchError::UnsafePath(format!(
+                "split output {} would overwrite input file",
+                cand.display()
+            )));
+        }
+        preview.push(cand);
+    }
+    Ok(PlannedOutputs {
+        primary: None,
+        split_stem,
+        preview_paths: preview,
+    })
 }

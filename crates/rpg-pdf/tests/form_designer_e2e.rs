@@ -3,7 +3,7 @@
 //! Signature Placeholder fields on plain PDFs, move/resize/delete, fill roundtrip,
 //! and cross-feature signing of a newly designed Signature field!).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-
+#![allow(clippy::too_many_lines)]
 use lopdf::{Document as LopdfDoc, Object, Stream, dictionary};
 use rpg_io::OpenPolicy;
 use rpg_model::{FormFieldId, FormFieldKind, FormWidget, PageIndex, PageRect, ResourceLimits};

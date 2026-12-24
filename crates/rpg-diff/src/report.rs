@@ -139,6 +139,7 @@ pub fn write_diff_report_markdown(report: &DiffReport, output: &Path) -> Result<
 }
 
 /// Write a self-contained HTML5 diff report (strictly XSS-escaped, with embedded PNG visual heatmaps).
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub fn write_diff_report_html(
     report: &DiffReport,
     ctx: &ReportRenderContext<'_>,

@@ -248,6 +248,7 @@ pub(crate) fn cmd_gen_cert(args: &[String]) -> Result<()> {
 }
 
 /// `rpg-cli sign <in.pdf> --out <out.pdf> (--p12 cert.p12 --p12-password pw | --cert c.pem --key k.pem) ...`
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub(crate) fn cmd_sign(args: &[String]) -> Result<()> {
     let mut input: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
@@ -352,6 +353,7 @@ pub(crate) fn cmd_sign(args: &[String]) -> Result<()> {
 }
 
 /// `rpg-cli verify <pdf> [--trust-ca <ca.pem>]... [--import-ca <ca.pem>] [--strict-trust] [--password PW] [--json] [--safe-io]`
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub(crate) fn cmd_verify(args: &[String]) -> Result<()> {
     let mut input: Option<PathBuf> = None;
     let mut trust_cas: Vec<PathBuf> = Vec::new();

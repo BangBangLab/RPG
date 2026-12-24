@@ -2,16 +2,17 @@
 //! AcroForm updates, and page rotation/crop deltas into a single PDF revision.
 
 use crate::annot_write::emit_annotations_incremental;
+use crate::ap_font::ApFontSet;
 use crate::document::PdfDocument;
 use crate::error::PdfError;
 use crate::form_design::emit_form_design_incremental;
+use crate::form_design_catalog::clear_need_appearances_if_all_have_ap;
 use crate::forms::emit_form_updates_incremental;
 use crate::incremental::{IncrementalWriter, PdfObj};
 use crate::ocr_layer::emit_ocr_layers_into;
 use crate::organize::apply_rotation_crop_incremental;
-use crate::pdf_util::add_helvetica_font;
 use rpg_io::{FileStamp, atomic_append_copy};
-use rpg_model::{Annotation, FormWidget, OcrPageResult, PageIndex, PagePlan};
+use rpg_model::{Annotation, FormWidget, OcrPageResult, PageIndex, PagePlan, PlanSaveKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -35,27 +36,28 @@ pub struct IncrementalBundle<'a> {
 }
 
 impl IncrementalBundle<'_> {
-    /// Serialize the combined incremental tail bytes ready to append to `doc`.
-    pub fn build_tail(&self, doc: &PdfDocument) -> Result<Vec<u8>, PdfError> {
+    fn check_permissions(
+        &self,
+        doc: &PdfDocument,
+        deleted: &BTreeSet<(PageIndex, u32)>,
+        deleted_forms: &BTreeSet<(PageIndex, u32)>,
+    ) -> Result<(), PdfError> {
         let sec = doc.security_info();
         if !self.ocr_pages.is_empty() && !sec.can_modify() {
             return Err(PdfError::Unsupported(
                 "document permissions disallow embedding OCR text layers".into(),
             ));
         }
-        let empty_del = BTreeSet::new();
-        let deleted = self.deleted_pdf_annots.unwrap_or(&empty_del);
-        let deleted_forms = self.deleted_form_widgets.unwrap_or(&empty_del);
-
-        if (!self.annotations.is_empty()
-            || !deleted.is_empty()
-            || !self.new_form_widgets.is_empty()
-            || !deleted_forms.is_empty())
-            && !sec.can_annotate()
+        if (!self.annotations.is_empty() || !deleted.is_empty()) && !sec.can_annotate() {
+            return Err(PdfError::Unsupported(
+                "document permissions disallow creating, modifying, or deleting annotations".into(),
+            ));
+        }
+        if (!self.new_form_widgets.is_empty() || !deleted_forms.is_empty())
+            && !(sec.can_annotate() && sec.can_modify())
         {
             return Err(PdfError::Unsupported(
-                "document permissions disallow creating, modifying, or deleting annotations/form fields"
-                    .into(),
+                "document permissions disallow creating or deleting form fields".into(),
             ));
         }
         if !self.form_updates.is_empty() && !sec.can_fill_forms() {
@@ -63,11 +65,25 @@ impl IncrementalBundle<'_> {
                 "document permissions disallow filling or updating form fields".into(),
             ));
         }
-        if self.page_plan.is_some() && !sec.can_assemble() {
+        if self
+            .page_plan
+            .as_ref()
+            .is_some_and(|p| p.save_kind() != PlanSaveKind::Unchanged)
+            && !sec.can_assemble()
+        {
             return Err(PdfError::Unsupported(
                 "document permissions disallow page rotation or cropping".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// Serialize the combined incremental tail bytes ready to append to `doc`.
+    pub fn build_tail(&self, doc: &PdfDocument) -> Result<Vec<u8>, PdfError> {
+        let empty_del = BTreeSet::new();
+        let deleted = self.deleted_pdf_annots.unwrap_or(&empty_del);
+        let deleted_forms = self.deleted_form_widgets.unwrap_or(&empty_del);
+        self.check_permissions(doc, deleted, deleted_forms)?;
 
         let mut writer = IncrementalWriter::for_document(doc)?;
         let mut page_patches: BTreeMap<PageIndex, Vec<(Vec<u8>, PdfObj)>> = BTreeMap::new();
@@ -77,14 +93,13 @@ impl IncrementalBundle<'_> {
             emit_ocr_layers_into(doc, &mut writer, self.ocr_pages, &mut page_patches)?;
         }
 
-        let needs_helv = !self.annotations.is_empty()
-            || !self.form_updates.is_empty()
-            || !self.new_form_widgets.is_empty();
-        let helv_font_id = if needs_helv {
-            add_helvetica_font(&mut writer)
-        } else {
-            0
-        };
+        let ap_fonts = ApFontSet::build_for_bundle(
+            &mut writer,
+            self.annotations,
+            self.form_updates,
+            self.new_form_widgets,
+            !deleted_forms.is_empty(),
+        );
 
         if !self.annotations.is_empty() || !deleted.is_empty() {
             emit_annotations_incremental(
@@ -92,7 +107,7 @@ impl IncrementalBundle<'_> {
                 &mut writer,
                 self.annotations,
                 deleted,
-                helv_font_id,
+                &ap_fonts,
                 &mut page_patches,
             )?;
         }
@@ -101,20 +116,35 @@ impl IncrementalBundle<'_> {
                 doc,
                 &mut writer,
                 self.form_updates,
-                helv_font_id,
+                &ap_fonts,
                 &mut parent_patches,
             )?;
         }
+        let updated_ap_objs: BTreeSet<u32> = self
+            .form_updates
+            .iter()
+            .filter(|w| {
+                !w.is_new()
+                    && !matches!(
+                        w.kind,
+                        rpg_model::FormFieldKind::SignaturePlaceholder { signed: true }
+                    )
+            })
+            .map(|w| w.widget_obj_num)
+            .collect();
         if !self.new_form_widgets.is_empty() || !deleted_forms.is_empty() {
             emit_form_design_incremental(
                 doc,
                 &mut writer,
                 self.new_form_widgets,
                 deleted_forms,
-                helv_font_id,
+                &updated_ap_objs,
+                &ap_fonts,
                 &mut page_patches,
                 &mut parent_patches,
             )?;
+        } else if !self.form_updates.is_empty() {
+            clear_need_appearances_if_all_have_ap(doc, &mut writer, &updated_ap_objs);
         }
         for (parent_num, entries) in parent_patches {
             writer.update_object(parent_num, 0, PdfObj::Dict(entries));

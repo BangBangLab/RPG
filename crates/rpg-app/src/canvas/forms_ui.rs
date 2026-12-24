@@ -1,381 +1,256 @@
-//! Interactive AcroForm widget overlay painted and edited directly on PDF pages.
+//! Interactive AcroForm widget overlay & read-only fallback painter:
+//! - Paper-keyed [`CanvasPalette`] tokens (zero raw `Color32` hues, zero per-frame clones).
+//! - Visual reading-order Tab traversal (top-to-bottom, left-to-right).
+//! - Zero vanishing AcroForm fields / signed signature seals in Annotate / Edit / Security modes.
 
-use crate::canvas::layout::page_rect_to_screen;
+use super::forms_widgets::{
+    FieldBox, paint_checkbox_visual, paint_radio_visual, paint_signature_visual, show_checkbox,
+    show_choice_field, show_radio, show_signature_field, show_text_field,
+};
+use crate::canvas::layout::page_rect_to_screen_rot;
+use crate::commands::{Cmd, WorkspaceMode};
+use crate::i18n::Locale;
 use crate::tab::DocumentTab;
-use crate::theme::Palette;
-use eframe::egui::{self, Align2, Color32, FontId, Rect, Stroke, StrokeKind};
+use crate::theme::{CanvasPalette, Palette};
+use eframe::egui::{self, Align2, FontId, Pos2, Rect, Stroke, StrokeKind};
 use rpg_edit::{SetFormBatchCmd, SetFormFieldCmd};
-use rpg_model::{FormFieldKind, FormWidget, PageIndex};
+use rpg_model::{FormFieldKind, FormWidget, PageIndex, PageMetrics, Rotation};
+use rpg_render::RenderTheme;
 
 /// Parameter bundle describing one page's interactive AcroForm overlay geometry.
 #[derive(Clone, Copy)]
 pub(crate) struct FormOverlayArgs {
     pub page: PageIndex,
+    pub metrics: PageMetrics,
+    pub view_rotation: Rotation,
     pub page_screen: Rect,
     pub canvas_clip: Rect,
     pub zoom: f32,
     pub highlight_fields: bool,
+    pub base_has_native_annots: bool,
+    pub block_pointer: bool,
+    pub render_theme: RenderTheme,
     pub palette: Palette,
+    pub locale: Locale,
 }
 
-#[derive(Clone, Copy)]
-struct FieldBox {
-    screen_r: Rect,
-    clip: Rect,
-    fill: Color32,
-    border: Color32,
-    palette: Palette,
-}
-
-/// Draw and handle interactive AcroForm fields located on `args.page`.
-pub(crate) fn show_page_forms(ui: &mut egui::Ui, tab: &mut DocumentTab, args: FormOverlayArgs) {
-    let can_fill = tab.doc.security_info().can_fill_forms();
-    let widgets: Vec<FormWidget> = tab
-        .overlay
-        .page_form_widgets(args.page)
-        .into_iter()
-        .cloned()
-        .map(|mut w| {
-            if !can_fill {
-                w.read_only = true;
-            }
-            w
-        })
-        .collect();
-    if widgets.is_empty() {
-        return;
+/// Draw and handle interactive AcroForm fields located on `args.page`, returning any
+/// navigation command (e.g. clicking an unsigned signature field opens Security signing).
+pub(crate) fn show_page_forms(
+    ui: &mut egui::Ui,
+    tab: &mut DocumentTab,
+    args: FormOverlayArgs,
+) -> Option<Cmd> {
+    if !tab.overlay.page_has_form_widgets(args.page) {
+        return None;
     }
-
-    let mut single_updates: Vec<FormWidget> = Vec::new();
-    let mut batch_updates: Vec<Vec<FormWidget>> = Vec::new();
+    let can_fill = tab.doc.security_info().can_fill_forms();
+    let cp = CanvasPalette::for_render_theme(args.render_theme);
     let fill = if args.highlight_fields {
-        Color32::from_rgba_unmultiplied(219, 234, 254, 175)
+        cp.form_fill_highlight
     } else {
-        Color32::from_rgba_unmultiplied(240, 246, 255, 110)
+        cp.form_fill
     };
     let border = if args.highlight_fields {
-        args.palette.accent
+        cp.canvas_accent
     } else {
-        Color32::from_rgb(138, 158, 192)
+        cp.form_border
     };
 
-    for widget in widgets {
-        let screen_r = page_rect_to_screen(widget.rect, args.page_screen, args.zoom);
-        if !screen_r.intersects(args.canvas_clip) {
+    let mut acc = FormUpdateAcc::default();
+    {
+        let mut widgets: Vec<&FormWidget> = tab.overlay.page_form_widgets(args.page);
+        // Sort widgets in visual reading order (row-banded top-to-bottom, then left-to-right)
+        // so keyboard Tab / Shift+Tab navigation flows naturally across forms.
+        widgets.sort_by_key(|w| {
+            (
+                (w.rect.y0 / 12.0).round() as i32,
+                w.rect.x0.round() as i32,
+                w.session_key(),
+            )
+        });
+        let painter = ui.painter().with_clip_rect(args.canvas_clip);
+        for widget in widgets {
+            let screen_r = page_rect_to_screen_rot(
+                widget.rect,
+                args.metrics.width_pt,
+                args.metrics.height_pt,
+                args.page_screen,
+                args.zoom,
+                args.view_rotation,
+            );
+            if !screen_r.intersects(args.canvas_clip) {
+                continue;
+            }
+            let is_dirty =
+                widget.is_new() || tab.overlay.is_form_widget_dirty(widget.session_key());
+            let fbox = FieldBox {
+                screen_r,
+                clip: args.canvas_clip,
+                zoom: args.zoom,
+                page_h_pt: widget.rect.height(),
+                fill,
+                border: if widget.required {
+                    cp.form_required_border
+                } else {
+                    border
+                },
+                read_only: widget.read_only || !can_fill,
+                block_pointer: args.block_pointer,
+                skip_unfocused_paint: args.base_has_native_annots
+                    && !args.highlight_fields
+                    && !is_dirty,
+                cp,
+                palette: args.palette,
+                locale: args.locale,
+            };
+            dispatch_form_widget(ui, &painter, tab, widget, fbox, &mut acc);
+        }
+    }
+
+    for next in acc.single {
+        tab.history
+            .execute(Box::new(SetFormFieldCmd::new(next)), &mut tab.overlay);
+    }
+    for group in acc.batch {
+        tab.history
+            .execute(Box::new(SetFormBatchCmd::new(group)), &mut tab.overlay);
+    }
+    acc.cmd
+}
+
+/// Non-interactive read-only visual fallback for AcroForm widgets & signed signature seals
+/// painted whenever `base_has_native_annots == false` outside `Forms` / `Read` modes
+/// (e.g. `Annotate`, `Edit`, `Security`) so switching to `RenderContent::PAGE` never makes
+/// form fields or digital signature seals disappear from the page.
+pub(crate) fn paint_readonly_page_forms(
+    painter: &egui::Painter,
+    tab: &DocumentTab,
+    args: FormOverlayArgs,
+) {
+    if !tab.overlay.page_has_form_widgets(args.page) {
+        return;
+    }
+    let cp = CanvasPalette::for_render_theme(args.render_theme);
+    let p = painter.with_clip_rect(args.canvas_clip);
+    for widget in tab.overlay.page_form_widgets(args.page) {
+        let sr = page_rect_to_screen_rot(
+            widget.rect,
+            args.metrics.width_pt,
+            args.metrics.height_pt,
+            args.page_screen,
+            args.zoom,
+            args.view_rotation,
+        );
+        if !sr.intersects(args.canvas_clip) {
             continue;
         }
-        let painter = ui.painter().with_clip_rect(args.canvas_clip);
-        let fbox = FieldBox {
-            screen_r,
-            clip: args.canvas_clip,
-            fill,
-            border,
-            palette: args.palette,
+        let border = if widget.required {
+            cp.form_required_border
+        } else {
+            cp.form_border
         };
-
+        let font_sz = (widget.rect.height() * args.zoom * 0.54).clamp(9.0, 20.0);
         match &widget.kind {
-            FormFieldKind::Checkbox { checked, on_state } => {
-                if let Some(next) = show_checkbox(ui, &painter, &widget, fbox, *checked, on_state) {
-                    single_updates.push(next);
-                }
+            FormFieldKind::Checkbox { checked, .. } => {
+                paint_checkbox_visual(&p, sr, *checked, cp.form_fill, border, cp);
             }
             FormFieldKind::Radio {
                 option_value,
                 selected,
-                options,
+                ..
             } => {
-                let id = ui.make_persistent_id(("rpg_radio", widget.session_key()));
-                let resp = ui.interact(fbox.screen_r, id, egui::Sense::click());
                 let is_on = selected.as_deref() == Some(option_value.as_str());
-                let r = (fbox.screen_r.width().min(fbox.screen_r.height()) * 0.45).max(4.0);
-                painter.circle_filled(fbox.screen_r.center(), r, Color32::WHITE);
-                painter.circle_stroke(fbox.screen_r.center(), r, Stroke::new(1.3, fbox.border));
-                if is_on {
-                    painter.circle_filled(fbox.screen_r.center(), r * 0.55, fbox.palette.accent);
-                }
-                if !widget.read_only && !is_on && resp.clicked() {
-                    let sib_opts: Vec<String> = tab
-                        .overlay
-                        .form_widgets()
-                        .filter(|w| w.field_id == widget.field_id)
-                        .filter_map(|w| match &w.kind {
-                            FormFieldKind::Radio { option_value, .. } => Some(option_value.clone()),
-                            _ => None,
-                        })
-                        .collect();
-                    let merged_opts = if sib_opts.is_empty() {
-                        options.clone()
-                    } else {
-                        sib_opts
-                    };
-                    let group: Vec<FormWidget> = tab
-                        .overlay
-                        .form_widgets()
-                        .filter(|w| w.field_id == widget.field_id)
-                        .cloned()
-                        .map(|mut sib| {
-                            if let FormFieldKind::Radio {
-                                option_value: sib_opt,
-                                ..
-                            } = &sib.kind
-                            {
-                                sib.kind = FormFieldKind::Radio {
-                                    option_value: sib_opt.clone(),
-                                    selected: Some(option_value.clone()),
-                                    options: merged_opts.clone(),
-                                };
-                            }
-                            sib
-                        })
-                        .collect();
-                    if !group.is_empty() {
-                        batch_updates.push(group);
-                    }
+                paint_radio_visual(&p, sr, is_on, border, cp);
+            }
+            FormFieldKind::Text { value, .. } => {
+                p.rect_filled(sr, 2u8, cp.form_fill);
+                p.rect_stroke(sr, 2u8, Stroke::new(1.0, border), StrokeKind::Inside);
+                if !value.is_empty() {
+                    let clip_p = p.with_clip_rect(sr.shrink(2.0).intersect(args.canvas_clip));
+                    clip_p.text(
+                        Pos2::new(sr.min.x + 6.0, sr.center().y),
+                        Align2::LEFT_CENTER,
+                        value,
+                        FontId::proportional(font_sz),
+                        cp.form_text_ink,
+                    );
                 }
             }
-            FormFieldKind::Text { .. } => {
-                if let Some(next) = show_text_field(ui, &painter, &widget, fbox) {
-                    single_updates.push(next);
-                }
-            }
-            FormFieldKind::Choice { .. } => {
-                if let Some(next) = show_choice_field(ui, &painter, &widget, fbox) {
-                    single_updates.push(next);
+            FormFieldKind::Choice { selected, .. } => {
+                p.rect_filled(sr, 2u8, cp.form_fill);
+                p.rect_stroke(sr, 2u8, Stroke::new(1.0, border), StrokeKind::Inside);
+                if let Some(val) = selected.as_deref()
+                    && !val.is_empty()
+                {
+                    let clip_p = p.with_clip_rect(sr.shrink(2.0).intersect(args.canvas_clip));
+                    clip_p.text(
+                        Pos2::new(sr.min.x + 6.0, sr.center().y),
+                        Align2::LEFT_CENTER,
+                        val,
+                        FontId::proportional(font_sz),
+                        cp.form_text_ink,
+                    );
                 }
             }
             FormFieldKind::SignaturePlaceholder { signed } => {
-                let bg = if *signed {
-                    Color32::from_rgba_unmultiplied(220, 252, 231, 150)
-                } else {
-                    Color32::from_rgba_unmultiplied(224, 231, 255, 165)
-                };
-                let stroke_col = if *signed {
-                    Color32::from_rgb(22, 163, 74)
-                } else {
-                    Color32::from_rgb(49, 46, 129)
-                };
-                painter.rect_filled(fbox.screen_r, 3u8, bg);
-                painter.rect_stroke(
-                    fbox.screen_r,
-                    3u8,
-                    Stroke::new(1.3, stroke_col),
-                    StrokeKind::Inside,
-                );
-                let text = if *signed {
-                    format!("✓ {}", widget.label)
-                } else {
-                    format!("✍ {}", widget.label)
-                };
-                painter.text(
-                    fbox.screen_r.center(),
-                    Align2::CENTER_CENTER,
-                    text,
-                    FontId::proportional((fbox.screen_r.height() * 0.34).clamp(9.0, 14.0)),
-                    stroke_col,
-                );
+                paint_signature_visual(&p, sr, &widget.label, *signed, false, cp);
             }
         }
     }
-
-    for next in single_updates {
-        tab.history
-            .execute(Box::new(SetFormFieldCmd::new(next)), &mut tab.overlay);
-    }
-    for group in batch_updates {
-        tab.history
-            .execute(Box::new(SetFormBatchCmd::new(group)), &mut tab.overlay);
-    }
 }
 
-fn show_checkbox(
-    ui: &mut egui::Ui,
-    painter: &egui::Painter,
-    widget: &FormWidget,
-    fbox: FieldBox,
-    checked: bool,
-    on_state: &str,
-) -> Option<FormWidget> {
-    let id = ui.make_persistent_id(("rpg_cb", widget.session_key()));
-    let resp = ui.interact(fbox.screen_r, id, egui::Sense::click());
-    let bg = if checked {
-        fbox.palette.accent
-    } else {
-        fbox.fill
-    };
-    painter.rect_filled(fbox.screen_r, 2u8, bg);
-    painter.rect_stroke(
-        fbox.screen_r,
-        2u8,
-        Stroke::new(1.2, fbox.border),
-        StrokeKind::Inside,
-    );
-    if checked {
-        painter.text(
-            fbox.screen_r.center(),
-            Align2::CENTER_CENTER,
-            "✓",
-            FontId::proportional((fbox.screen_r.height() * 0.78).clamp(10.0, 22.0)),
-            Color32::WHITE,
-        );
-    }
-    if !widget.read_only && resp.clicked() {
-        let mut next = widget.clone();
-        next.kind = FormFieldKind::Checkbox {
-            checked: !checked,
-            on_state: on_state.to_owned(),
-        };
-        return Some(next);
-    }
-    None
+#[derive(Default)]
+struct FormUpdateAcc {
+    single: Vec<FormWidget>,
+    batch: Vec<Vec<FormWidget>>,
+    cmd: Option<Cmd>,
 }
 
-fn show_text_field(
+fn dispatch_form_widget(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
+    tab: &DocumentTab,
     widget: &FormWidget,
     fbox: FieldBox,
-) -> Option<FormWidget> {
-    let FormFieldKind::Text {
-        value,
-        multiline,
-        max_len,
-    } = &widget.kind
-    else {
-        return None;
-    };
-    painter.rect_filled(fbox.screen_r, 2u8, fbox.fill);
-    painter.rect_stroke(
-        fbox.screen_r,
-        2u8,
-        Stroke::new(1.0, fbox.border),
-        StrokeKind::Inside,
-    );
-    let mut buf = value.clone();
-    let inner_r = fbox.screen_r.shrink2(egui::Vec2::new(6.0, 2.0));
-    let mut edit_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(inner_r)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    edit_ui.set_clip_rect(fbox.screen_r.intersect(fbox.clip));
-    let resp = if *multiline {
-        edit_ui.add_enabled(
-            !widget.read_only,
-            egui::TextEdit::multiline(&mut buf)
-                .id_salt(("rpg_tx", widget.session_key()))
-                .frame(egui::Frame::NONE)
-                .desired_width(inner_r.width().max(24.0)),
-        )
-    } else {
-        edit_ui.add_enabled(
-            !widget.read_only,
-            egui::TextEdit::singleline(&mut buf)
-                .id_salt(("rpg_tx", widget.session_key()))
-                .frame(egui::Frame::NONE)
-                .desired_width(inner_r.width().max(24.0)),
-        )
-    };
-    if resp.changed() {
-        if let Some(limit) = *max_len {
-            buf = buf.chars().take(limit).collect();
-        }
-        let mut next = widget.clone();
-        next.kind = FormFieldKind::Text {
-            value: buf,
-            multiline: *multiline,
-            max_len: *max_len,
-        };
-        return Some(next);
-    }
-    None
-}
-
-fn show_choice_field(
-    ui: &mut egui::Ui,
-    painter: &egui::Painter,
-    widget: &FormWidget,
-    fbox: FieldBox,
-) -> Option<FormWidget> {
-    let FormFieldKind::Choice {
-        selected,
-        options,
-        editable,
-    } = &widget.kind
-    else {
-        return None;
-    };
-    painter.rect_filled(fbox.screen_r, 2u8, fbox.fill);
-    painter.rect_stroke(
-        fbox.screen_r,
-        2u8,
-        Stroke::new(1.0, fbox.border),
-        StrokeKind::Inside,
-    );
-    let combo_r = fbox.screen_r.shrink2(egui::Vec2::new(2.0, 1.0));
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(combo_r)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    child.set_clip_rect(fbox.screen_r.intersect(fbox.clip));
-    let cur_label = selected.as_deref().unwrap_or("—");
-    let mut picked = selected.clone();
-    child.add_enabled_ui(!widget.read_only, |ui| {
-        if *editable {
-            let mut custom_buf = picked.clone().unwrap_or_default();
-            let text_w = (combo_r.width() - 26.0).max(24.0);
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut custom_buf)
-                        .id_salt(("rpg_ch_ed", widget.session_key()))
-                        .frame(egui::Frame::NONE)
-                        .desired_width(text_w),
-                )
-                .changed()
-            {
-                picked = if custom_buf.is_empty() {
-                    None
-                } else {
-                    Some(custom_buf)
-                };
+    acc: &mut FormUpdateAcc,
+) {
+    match &widget.kind {
+        FormFieldKind::Checkbox { checked, on_state } => {
+            if let Some(next) = show_checkbox(ui, painter, widget, fbox, *checked, on_state) {
+                acc.single.push(next);
             }
-            egui::ComboBox::from_id_salt(("rpg_ch", widget.session_key()))
-                .width(18.0)
-                .selected_text("")
-                .show_ui(ui, |ui| {
-                    for opt in options {
-                        if ui
-                            .selectable_label(picked.as_deref() == Some(opt.as_str()), opt)
-                            .clicked()
-                        {
-                            picked = Some(opt.clone());
-                        }
-                    }
-                });
-        } else {
-            egui::ComboBox::from_id_salt(("rpg_ch", widget.session_key()))
-                .width(combo_r.width().max(48.0))
-                .selected_text(cur_label)
-                .show_ui(ui, |ui| {
-                    for opt in options {
-                        if ui
-                            .selectable_label(picked.as_deref() == Some(opt.as_str()), opt)
-                            .clicked()
-                        {
-                            picked = Some(opt.clone());
-                        }
-                    }
-                });
         }
-    });
-    if picked != *selected && !widget.read_only {
-        let mut next = widget.clone();
-        next.kind = FormFieldKind::Choice {
-            selected: picked,
-            options: options.clone(),
-            editable: *editable,
-        };
-        return Some(next);
+        FormFieldKind::Radio {
+            option_value,
+            selected,
+            options,
+        } => {
+            if let Some(group) = show_radio(
+                ui,
+                painter,
+                tab,
+                widget,
+                fbox,
+                (option_value, selected, options),
+            ) {
+                acc.batch.push(group);
+            }
+        }
+        FormFieldKind::Text { .. } => {
+            if let Some(next) = show_text_field(ui, painter, widget, fbox) {
+                acc.single.push(next);
+            }
+        }
+        FormFieldKind::Choice { .. } => {
+            if let Some(next) = show_choice_field(ui, painter, widget, fbox) {
+                acc.single.push(next);
+            }
+        }
+        FormFieldKind::SignaturePlaceholder { signed } => {
+            if show_signature_field(ui, painter, widget, fbox, *signed) {
+                acc.cmd = Some(Cmd::SetWorkspaceMode(WorkspaceMode::Security));
+            }
+        }
     }
-    None
 }

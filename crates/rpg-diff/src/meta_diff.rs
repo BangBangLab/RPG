@@ -5,6 +5,7 @@ use rpg_pdf::{PdfDocument, extract_raw_signatures};
 use std::collections::BTreeMap;
 
 /// Compare document-level metadata, structure, AcroForm values, annotations, and security state.
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub(crate) fn diff_document_metadata(
     doc_a: &PdfDocument,
     doc_b: &PdfDocument,

@@ -21,7 +21,6 @@ pub fn rasterize_tile(
     doc: &PdfDocument,
     key: TileKey,
     pixel_rect: PixelRect,
-    include_annotations: bool,
     limits: &ResourceLimits,
 ) -> Result<TileBitmap, RenderError> {
     let page_idx = key.page;
@@ -59,7 +58,7 @@ pub fn rasterize_tile(
     };
 
     let scale = f64::from(key.scale());
-    let settings = interpreter_settings(include_annotations);
+    let settings = interpreter_settings(key.include_annotations);
     let render_settings = RenderSettings::default();
     let pdf = doc.syntax();
     let Some(raw_page) = pdf.pages().get(page_idx.as_usize()) else {
@@ -134,6 +133,7 @@ pub fn rasterize_page(
         tile_y: 0,
         tile_size: 0,
         theme,
+        include_annotations,
     };
     rasterize_tile(
         doc,
@@ -144,7 +144,6 @@ pub fn rasterize_page(
             width,
             height,
         },
-        include_annotations,
         limits,
     )
 }

@@ -1,9 +1,21 @@
 //! Offscreen `egui::Context` UI harness tests covering navigation, zooming,
 //! full-document search, all workspace modes, themes, and visual-review scenarios.
 
+#![allow(clippy::too_many_lines)]
 mod fixtures;
+mod phase1_2_behavior;
+mod phase1_p0;
+mod phase2_reading;
+mod phase3_wysiwyg;
+mod phase4_2_organizer_studios;
+mod phase4_annots_forms;
 mod screenshot;
-mod visual_scenarios;
+mod visual_authoring;
+mod visual_phase1_2;
+mod visual_phase2;
+mod visual_phase3;
+mod visual_reader;
+mod visual_studios;
 
 use crate::app::RpgApp;
 use crate::commands::{Cmd, WorkspaceMode};
@@ -71,5 +83,6 @@ fn offscreen_reader_navigation_zoom_search_and_theme_pipeline() {
         app.apply(cmd);
         step_frame(&ctx, &mut app, 0.9);
     }
-    assert_eq!(app.active_page(), Some(PageIndex(10)));
+    // In ContinuousFacing mode, page 11 sits on spread [10, 11]; PrevPage steps cleanly to spread [8, 9].
+    assert_eq!(app.active_page(), Some(PageIndex(8)));
 }

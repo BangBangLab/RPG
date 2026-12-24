@@ -95,8 +95,9 @@ fn ocr_layer_to_styled_lines(layer: &PageTextLayer) -> Vec<StyledLine> {
         .iter()
         .filter(|l| !l.text.trim().is_empty())
         .map(|l| {
+            let fs = l.font_size_pt.clamp(6.0, 72.0);
             let style = SpanStyle {
-                font_size_pt: l.font_size_pt.clamp(6.0, 72.0),
+                font_size_pt: fs,
                 ..SpanStyle::default()
             };
             StyledLine {
@@ -107,7 +108,7 @@ fn ocr_layer_to_styled_lines(layer: &PageTextLayer) -> Vec<StyledLine> {
                     rect: l.rect,
                     style,
                 }],
-                font_size_pt: style.font_size_pt,
+                font_size_pt: fs,
                 is_vertical: l.direction == rpg_model::WritingDirection::Vertical,
             }
         })

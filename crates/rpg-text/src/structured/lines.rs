@@ -31,9 +31,17 @@ pub(super) fn assemble_styled_lines(mut glyphs: Vec<StyledGlyph>) -> Vec<StyledL
     lines
 }
 
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 fn assemble_horizontal(mut glyphs: Vec<StyledGlyph>, reversed: bool) -> Vec<StyledLine> {
     if glyphs.is_empty() {
         return Vec::new();
+    }
+    for g in &mut glyphs {
+        // Unshift text-rise (`Ts`) before horizontal line bucketing so superscripts/subscripts
+        // sit on their host line's true baseline instead of pulling the line upward.
+        if g.style.baseline_shift_pt.is_finite() && g.style.baseline_shift_pt.abs() <= 24.0 {
+            g.baseline_y += g.style.baseline_shift_pt;
+        }
     }
     glyphs.sort_by(|a, b| {
         a.baseline_y
@@ -141,9 +149,17 @@ fn assemble_horizontal(mut glyphs: Vec<StyledGlyph>, reversed: bool) -> Vec<Styl
     lines
 }
 
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 fn assemble_vertical(mut glyphs: Vec<StyledGlyph>, upward: bool) -> Vec<StyledLine> {
     if glyphs.is_empty() {
         return Vec::new();
+    }
+    for g in &mut glyphs {
+        // Unshift text-rise (`Ts`) before horizontal line bucketing so superscripts/subscripts
+        // sit on their host line's true baseline instead of pulling the line upward.
+        if g.style.baseline_shift_pt.is_finite() && g.style.baseline_shift_pt.abs() <= 24.0 {
+            g.baseline_y += g.style.baseline_shift_pt;
+        }
     }
     glyphs.sort_by(|a, b| {
         if upward {
@@ -243,7 +259,7 @@ fn assemble_vertical(mut glyphs: Vec<StyledGlyph>, upward: bool) -> Vec<StyledLi
     lines
 }
 
-fn is_cjk(c: char) -> bool {
+pub(crate) fn is_cjk(c: char) -> bool {
     matches!(
         c as u32,
         0x3000..=0x303F

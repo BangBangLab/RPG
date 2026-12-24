@@ -1,25 +1,17 @@
-//! Low-level PDF `/FT /Sig` signature field extraction and two-pass incremental
-//! `/ByteRange` + visible seal `/AP /N` writer primitives (zero crypto deps).
+//! Low-level PDF `/FT /Sig` signature field extraction and shared emission spec
+//! (incremental writer lives in [`crate::sig_write`]; zero crypto deps).
 
 use crate::document::PdfDocument;
 use crate::error::PdfError;
-use crate::incremental::{
-    IncrementalWriter, PdfObj, PreparedSignatureTail, clone_hayro_dict_entries,
-    maybe_ref_to_pdf_obj,
-};
-use crate::pdf_util::{
-    add_helvetica_font, decode_pdf_text_string, encode_utf16be, hayro_rect_to_pdf, pdf_rect_obj,
-    set_dict_key,
-};
-use crate::sig_stamp::emit_signature_stamp_ap;
+use crate::pdf_util::{decode_pdf_text_string, hayro_rect_to_pdf};
 use hayro_syntax::Pdf;
 use hayro_syntax::object::{
     Array, Dict, MaybeRef, Name, Object, Rect as HayroRect, String as PdfString,
 };
-use rpg_model::{
-    DocMdpPermission, PageIndex, PageRect, PdfRect, SignatureAppearance, SignatureSubFilter,
-};
+use rpg_model::{DocMdpPermission, PageIndex, PageRect, SignatureAppearance, SignatureSubFilter};
 use std::collections::{HashMap, HashSet};
+
+pub use crate::sig_write::build_signature_incremental_tail;
 
 /// Default binary DER capacity reserved in `/Contents <...>` (16 KiB = 32,768 hex chars).
 pub const DEFAULT_SIG_PLACEHOLDER_BYTES: usize = 16_384;
@@ -72,6 +64,8 @@ pub struct SignatureEmitSpec {
     pub appearance: SignatureAppearance,
     /// Optional DocMDP certification permission level (`/P 1|2|3`).
     pub doc_mdp: Option<DocMdpPermission>,
+    /// Optional existing unsigned `/FT /Sig` widget indirect object number to sign in-place.
+    pub existing_widget_obj: Option<u32>,
     /// Binary DER bytes reserved for `/Contents` (defaults to [`DEFAULT_SIG_PLACEHOLDER_BYTES`]).
     pub placeholder_bytes: usize,
 }
@@ -349,209 +343,4 @@ fn parse_doc_mdp_permission(v: &Dict<'_>) -> Option<DocMdpPermission> {
         }
     }
     None
-}
-
-/// Build an incremental PDF signature revision with fixed-width `/ByteRange` and `/Contents` placeholders.
-///
-/// Preserves all existing AcroForm fields (direct and indirect) and prior signatures cleanly for countersigning.
-pub fn build_signature_incremental_tail(
-    doc: &PdfDocument,
-    spec: &SignatureEmitSpec,
-) -> Result<PreparedSignatureTail, PdfError> {
-    let target_page = spec.appearance.page;
-    let metrics = doc.page_metrics(target_page)?;
-    let raw_page =
-        doc.syntax()
-            .pages()
-            .get(target_page.as_usize())
-            .ok_or(PdfError::PageOutOfRange {
-                page: target_page,
-                total: doc.page_count(),
-            })?;
-    let page_obj_id = raw_page.raw().obj_id().ok_or_else(|| {
-        PdfError::Invalid(format!(
-            "page {} dictionary is not an indirect object",
-            target_page.to_number()
-        ))
-    })?;
-
-    let existing_names: HashSet<String> = extract_raw_signatures(doc)?
-        .into_iter()
-        .map(|s| s.field_name)
-        .collect();
-
-    let mut writer = IncrementalWriter::for_document(doc)?;
-    let sig_obj_id = writer.reserve_object_id();
-    let widget_obj_id = writer.reserve_object_id();
-    let placeholder_cap = spec.placeholder_bytes.max(4096);
-
-    let mut sig_entries = vec![
-        (b"Type".to_vec(), PdfObj::name("Sig")),
-        (b"Filter".to_vec(), PdfObj::name("Adobe.PPKLite")),
-        (
-            b"SubFilter".to_vec(),
-            PdfObj::name(spec.sub_filter.as_pdf_name()),
-        ),
-        (b"ByteRange".to_vec(), PdfObj::ByteRangePlaceholder),
-        (
-            b"Contents".to_vec(),
-            PdfObj::SigContentsPlaceholder(placeholder_cap),
-        ),
-        (
-            b"M".to_vec(),
-            PdfObj::String(spec.pdf_date.as_bytes().to_vec()),
-        ),
-    ];
-    if !spec.signer_name.is_empty() {
-        sig_entries.push((
-            b"Name".to_vec(),
-            PdfObj::String(encode_utf16be(&spec.signer_name)),
-        ));
-    }
-    if let Some(reason) = &spec.appearance.reason
-        && !reason.is_empty()
-    {
-        sig_entries.push((b"Reason".to_vec(), PdfObj::String(encode_utf16be(reason))));
-    }
-    if let Some(loc) = &spec.appearance.location
-        && !loc.is_empty()
-    {
-        sig_entries.push((b"Location".to_vec(), PdfObj::String(encode_utf16be(loc))));
-    }
-    if let Some(contact) = &spec.appearance.contact_info
-        && !contact.is_empty()
-    {
-        sig_entries.push((
-            b"ContactInfo".to_vec(),
-            PdfObj::String(encode_utf16be(contact)),
-        ));
-    }
-    if let Some(mdp) = spec.doc_mdp {
-        let sig_ref = PdfObj::dict(vec![
-            ("Type", PdfObj::name("SigRef")),
-            ("TransformMethod", PdfObj::name("DocMDP")),
-            (
-                "TransformParams",
-                PdfObj::dict(vec![
-                    ("Type", PdfObj::name("TransformParams")),
-                    ("P", PdfObj::Int(i64::from(mdp as u8))),
-                    ("V", PdfObj::name("1.2")),
-                ]),
-            ),
-        ]);
-        sig_entries.push((b"Reference".to_vec(), PdfObj::Array(vec![sig_ref])));
-    }
-    writer.update_object(sig_obj_id, 0, PdfObj::Dict(sig_entries));
-
-    let pdf_rect = if spec.appearance.visible {
-        metrics.transform().page_rect_to_pdf(spec.appearance.rect)
-    } else {
-        PdfRect::new(0.0, 0.0, 0.0, 0.0)
-    };
-    let mut field_name = if spec.field_name.trim().is_empty() {
-        format!("Signature_{sig_obj_id}")
-    } else {
-        spec.field_name.trim().to_owned()
-    };
-    if existing_names.contains(&field_name) {
-        field_name = format!("{field_name}_{sig_obj_id}");
-    }
-
-    let mut widget_entries = vec![
-        (b"Type".to_vec(), PdfObj::name("Annot")),
-        (b"Subtype".to_vec(), PdfObj::name("Widget")),
-        (b"FT".to_vec(), PdfObj::name("Sig")),
-        (b"T".to_vec(), PdfObj::String(encode_utf16be(&field_name))),
-        (b"V".to_vec(), PdfObj::Ref(sig_obj_id, 0)),
-        (b"Rect".to_vec(), pdf_rect_obj(pdf_rect)),
-        (b"F".to_vec(), PdfObj::Int(132)), // Print (4) | Locked (128)
-        (
-            b"P".to_vec(),
-            PdfObj::Ref(page_obj_id.obj_number, page_obj_id.gen_number as u16),
-        ),
-    ];
-    if spec.appearance.visible {
-        let helv_id = add_helvetica_font(&mut writer);
-        let ap_id = emit_signature_stamp_ap(&mut writer, pdf_rect, spec, helv_id);
-        widget_entries.push((
-            b"AP".to_vec(),
-            PdfObj::dict(vec![("N", PdfObj::Ref(ap_id, 0))]),
-        ));
-    }
-    writer.update_object(widget_obj_id, 0, PdfObj::Dict(widget_entries));
-
-    let xref = doc.syntax().xref();
-    let mut page_entries = clone_hayro_dict_entries(raw_page.raw());
-    let mut annots_vec = resolve_array_entries(xref, &page_entries, b"Annots");
-    annots_vec.push(PdfObj::Ref(widget_obj_id, 0));
-    set_dict_key(&mut page_entries, b"Annots", PdfObj::Array(annots_vec));
-    writer.update_object(
-        page_obj_id.obj_number,
-        page_obj_id.gen_number as u16,
-        PdfObj::Dict(page_entries),
-    );
-
-    let root_id = xref.root_id();
-    let catalog = xref
-        .get::<Dict<'_>>(root_id)
-        .ok_or_else(|| PdfError::Invalid("missing PDF Catalog".into()))?;
-    let mut cat_entries = clone_hayro_dict_entries(&catalog);
-    let mut af_entries = catalog
-        .get::<Dict<'_>>(b"AcroForm")
-        .map(|d| clone_hayro_dict_entries(&d))
-        .unwrap_or_default();
-    let mut fields_vec = resolve_array_entries(xref, &af_entries, b"Fields");
-    fields_vec.push(PdfObj::Ref(widget_obj_id, 0));
-    set_dict_key(&mut af_entries, b"Fields", PdfObj::Array(fields_vec));
-    set_dict_key(&mut af_entries, b"SigFlags", PdfObj::Int(3));
-
-    if let Some(af_ref) = catalog.get_ref(b"AcroForm") {
-        writer.update_object(
-            af_ref.obj_number,
-            af_ref.gen_number as u16,
-            PdfObj::Dict(af_entries),
-        );
-    } else {
-        let new_af = writer.add_object(PdfObj::Dict(af_entries));
-        set_dict_key(&mut cat_entries, b"AcroForm", PdfObj::Ref(new_af, 0));
-    }
-
-    if spec.doc_mdp.is_some() {
-        let mut perms_entries = catalog
-            .get::<Dict<'_>>(b"Perms")
-            .map(|d| clone_hayro_dict_entries(&d))
-            .unwrap_or_default();
-        set_dict_key(&mut perms_entries, b"DocMDP", PdfObj::Ref(sig_obj_id, 0));
-        set_dict_key(&mut cat_entries, b"Perms", PdfObj::Dict(perms_entries));
-    }
-
-    writer.update_object(
-        root_id.obj_number,
-        root_id.gen_number as u16,
-        PdfObj::Dict(cat_entries),
-    );
-
-    writer.finish_for_signature()
-}
-
-fn resolve_array_entries(
-    xref: &hayro_syntax::xref::XRef,
-    dict_entries: &[(Vec<u8>, PdfObj)],
-    key: &[u8],
-) -> Vec<PdfObj> {
-    match dict_entries.iter().find(|(k, _)| k == key) {
-        Some((_, PdfObj::Array(items))) => items.clone(),
-        Some((_, PdfObj::Ref(num, gen_num))) => xref
-            .get::<Array<'_>>(hayro_syntax::object::ObjectIdentifier::new(
-                *num,
-                i32::from(*gen_num),
-            ))
-            .map(|arr| {
-                arr.raw_iter()
-                    .map(|it| maybe_ref_to_pdf_obj(it, 1))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    }
 }

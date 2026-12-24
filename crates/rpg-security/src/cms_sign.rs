@@ -52,6 +52,7 @@ pub(crate) fn digest_kind_for_identity(identity: &SigningIdentity) -> DigestKind
 }
 
 /// Build a DER-encoded RFC 5652 detached `ContentInfo(SignedData)` over `byte_range_digest`.
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub(crate) fn build_detached_cms_signature(
     identity: &SigningIdentity,
     byte_range_digest: &[u8],

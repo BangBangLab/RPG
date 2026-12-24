@@ -54,6 +54,7 @@ type PageImageHits = (Vec<u8>, Vec<ImageHit>);
 
 /// Permanently scrub redacted text, image pixels, and annotations, writing a clean
 /// single-revision PDF (no `/Prev` incremental history) atomically to `dst`.
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub fn apply_redactions(
     doc: &PdfDocument,
     redactions: &[RedactionSpec],

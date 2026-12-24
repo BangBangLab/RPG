@@ -18,6 +18,7 @@ const WM_FONT_KEY: &str = "RpgWmF0";
 const WM_GS_KEY: &str = "RpgWmGs0";
 
 /// Build the incremental PDF tail adding a vector text watermark to selected pages.
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub fn build_watermark_incremental_tail(
     doc: &PdfDocument,
     spec: &WatermarkSpec,

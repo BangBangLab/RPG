@@ -21,7 +21,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -95,6 +95,7 @@ tempfile = "3"
 thiserror = "2"
 tiff = { version = "0.11.3", default-features = false, features = ["deflate", "lzw", "jpeg", "fax"] }
 ttf-parser = "0.25"
+unicode-segmentation = "1.14"
 vello_cpu = { version = "0.4", default-features = false, features = ["std", "u8_pipeline"] }
 x509-cert = { version = "0.2.5", features = ["builder", "pem"] }
 zeroize = { version = "1.9", features = ["derive"] }
@@ -113,6 +114,8 @@ expect_used = "deny"
 dbg_macro = "deny"
 todo = "warn"
 large_futures = "warn"
+too_many_lines = "warn"
+cognitive_complexity = "warn"
 
 [profile.dev]
 debug = 0

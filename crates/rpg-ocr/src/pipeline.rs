@@ -9,8 +9,9 @@ use rpg_io::ResourceLocator;
 use rpg_model::{JobToken, OcrConfig, OcrPageResult, PageIndex, ResourceLimits};
 use rpg_pdf::PdfDocument;
 use std::collections::{HashSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -97,10 +98,17 @@ pub fn recognize_pages_pipelined(
 /// Events emitted asynchronously by [`StreamingOcrScheduler`].
 #[derive(Debug, Clone)]
 pub enum OcrEvent {
-    /// A page finished OCR and is ready to install into the live text overlay.
-    Completed(OcrPageResult),
+    /// A page finished OCR and is ready to install into the matching document's session layer.
+    Completed {
+        /// Unique document identifier (`PdfDocument::doc_id`) preventing cross-tab contamination.
+        doc_id: u64,
+        /// Completed page OCR result.
+        result: OcrPageResult,
+    },
     /// OCR failed on a page (isolated; scheduler remains operational).
     Failed {
+        /// Unique document identifier (`PdfDocument::doc_id`).
+        doc_id: u64,
         /// Page index.
         page: PageIndex,
         /// User-facing diagnostic string.
@@ -109,13 +117,15 @@ pub enum OcrEvent {
 }
 
 struct OcrTask {
-    doc: Arc<PdfDocument>,
+    doc_id: u64,
+    doc: Weak<PdfDocument>,
     page: PageIndex,
 }
 
 struct SchedulerQueue {
     pending: VecDeque<OcrTask>,
-    queued_pages: HashSet<PageIndex>,
+    queued_pages: HashSet<(u64, PageIndex)>,
+    in_flight: Option<(u64, PageIndex)>,
     shutdown: bool,
 }
 
@@ -143,6 +153,7 @@ impl StreamingOcrScheduler {
             Mutex::new(SchedulerQueue {
                 pending: VecDeque::new(),
                 queued_pages: HashSet::new(),
+                in_flight: None,
                 shutdown: false,
             }),
             Condvar::new(),
@@ -165,24 +176,56 @@ impl StreamingOcrScheduler {
         }
     }
 
+    #[cfg(test)]
+    fn new_without_worker() -> Self {
+        let queue = Arc::new((
+            Mutex::new(SchedulerQueue {
+                pending: VecDeque::new(),
+                queued_pages: HashSet::new(),
+                in_flight: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let (_tx, rx) = mpsc::channel();
+        Self {
+            queue,
+            receiver: Mutex::new(rx),
+            worker: None,
+            stopped: AtomicBool::new(false),
+        }
+    }
+
     /// Submit a page for OCR; `viewport_first = true` places it at the very front of the queue.
-    pub fn enqueue(&self, doc: Arc<PdfDocument>, page: PageIndex, viewport_first: bool) {
+    pub fn enqueue(&self, doc: &Arc<PdfDocument>, page: PageIndex, viewport_first: bool) {
+        let doc_id = doc.doc_id();
+        let key = (doc_id, page);
         let (lock, cvar) = &*self.queue;
         let mut q = lock.lock();
         if q.shutdown {
             return;
         }
-        if q.queued_pages.contains(&page) {
+        if q.in_flight == Some(key) {
+            return;
+        }
+        if q.queued_pages.contains(&key) {
             if viewport_first
-                && let Some(pos) = q.pending.iter().position(|t| t.page == page)
+                && let Some(pos) = q
+                    .pending
+                    .iter()
+                    .position(|t| t.doc_id == doc_id && t.page == page)
                 && let Some(task) = q.pending.remove(pos)
             {
                 q.pending.push_front(task);
             }
             return;
         }
-        q.queued_pages.insert(page);
-        let task = OcrTask { doc, page };
+        q.queued_pages.insert(key);
+        let task = OcrTask {
+            doc_id,
+            doc: Arc::downgrade(doc),
+            page,
+        };
         if viewport_first {
             q.pending.push_front(task);
         } else {
@@ -191,7 +234,15 @@ impl StreamingOcrScheduler {
         cvar.notify_one();
     }
 
-    /// Clear all pending queued pages (e.g., when switching or closing a document).
+    /// Cancel all pending queued pages belonging only to `doc_id`, leaving other open tabs intact.
+    pub fn cancel_doc(&self, doc_id: u64) {
+        let (lock, _) = &*self.queue;
+        let mut q = lock.lock();
+        q.pending.retain(|t| t.doc_id != doc_id);
+        q.queued_pages.retain(|(id, _)| *id != doc_id);
+    }
+
+    /// Clear all pending queued pages across all documents.
     pub fn clear_pending(&self) {
         let (lock, _) = &*self.queue;
         let mut q = lock.lock();
@@ -199,10 +250,11 @@ impl StreamingOcrScheduler {
         q.queued_pages.clear();
     }
 
-    /// Number of pages currently waiting in the OCR queue.
+    /// Number of pages currently waiting in or actively executing on the OCR queue.
     #[must_use]
     pub fn pending_len(&self) -> usize {
-        self.queue.0.lock().pending.len()
+        let q = self.queue.0.lock();
+        q.pending.len() + usize::from(q.in_flight.is_some())
     }
 
     /// Drain all completed OCR events without blocking the UI thread.
@@ -236,6 +288,16 @@ impl Drop for StreamingOcrScheduler {
     }
 }
 
+struct OcrInFlightGuard<'a> {
+    queue: &'a (Mutex<SchedulerQueue>, Condvar),
+}
+
+impl Drop for OcrInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.queue.0.lock().in_flight = None;
+    }
+}
+
 fn stream_worker(
     queue: Arc<(Mutex<SchedulerQueue>, Condvar)>,
     config: OcrConfig,
@@ -258,7 +320,9 @@ fn stream_worker(
             }
             let next = q.pending.pop_front();
             if let Some(ref t) = next {
-                q.queued_pages.remove(&t.page);
+                let key = (t.doc_id, t.page);
+                q.queued_pages.remove(&key);
+                q.in_flight = Some(key);
             }
             next
         };
@@ -266,28 +330,134 @@ fn stream_worker(
         let Some(task) = task else {
             continue;
         };
+        let _in_flight_guard = OcrInFlightGuard { queue: &queue };
 
-        let engine_ref = loaded_engine.get_or_insert_with(|| {
-            OcrEngine::load(config.clone(), &locator).map_err(|e| e.to_string())
-        });
-
-        let event = match engine_ref {
-            Ok(engine) => match recognize_page(engine, &task.doc, task.page, &limits) {
-                Ok(res) => OcrEvent::Completed(res),
-                Err(err) => OcrEvent::Failed {
-                    page: task.page,
-                    error: err.to_string(),
-                },
-            },
-            Err(init_err) => OcrEvent::Failed {
-                page: task.page,
-                error: init_err.clone(),
-            },
+        // Drop tasks whose parent document tab has already been closed.
+        let Some(doc) = task.doc.upgrade() else {
+            continue;
         };
+
+        let doc_id = task.doc_id;
+        let page = task.page;
+        let event = catch_unwind(AssertUnwindSafe(|| {
+            let engine_ref = loaded_engine.get_or_insert_with(|| {
+                OcrEngine::load(config.clone(), &locator).map_err(|e| e.to_string())
+            });
+            match engine_ref {
+                Ok(engine) => match recognize_page(engine, &doc, page, &limits) {
+                    Ok(result) => OcrEvent::Completed { doc_id, result },
+                    Err(err) => OcrEvent::Failed {
+                        doc_id,
+                        page,
+                        error: err.to_string(),
+                    },
+                },
+                Err(init_err) => OcrEvent::Failed {
+                    doc_id,
+                    page,
+                    error: init_err.clone(),
+                },
+            }
+        }))
+        .unwrap_or_else(|_| OcrEvent::Failed {
+            doc_id,
+            page,
+            error: "OCR worker panicked".to_owned(),
+        });
 
         let _ = tx.send(event);
         if let Some(cb) = &wake {
             cb();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn minimal_pdf() -> Arc<PdfDocument> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        let o1 = out.len();
+        out.extend_from_slice(b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+        let o2 = out.len();
+        out.extend_from_slice(b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n");
+        let o3 = out.len();
+        out.extend_from_slice(
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >> endobj\n",
+        );
+        let xref = out.len();
+        out.extend_from_slice(b"xref\n0 4\n0000000000 65535 f \n");
+        for off in [o1, o2, o3] {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer << /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        Arc::new(PdfDocument::from_bytes(out, "", &ResourceLimits::default()).unwrap())
+    }
+
+    #[test]
+    fn streaming_scheduler_dedups_promotes_and_cancels_by_doc() {
+        let doc_a = minimal_pdf();
+        let doc_b = minimal_pdf();
+        assert_ne!(doc_a.doc_id(), doc_b.doc_id());
+        let scheduler = StreamingOcrScheduler::new_without_worker();
+        // Deterministic queue test without a live worker thread racing `pending`/`in_flight`.
+        {
+            let mut q = scheduler.queue.0.lock();
+            q.in_flight = Some((doc_a.doc_id(), PageIndex(0)));
+        }
+        // In-flight page must be deduped and counted in pending_len.
+        scheduler.enqueue(&doc_a, PageIndex(0), true);
+        assert_eq!(scheduler.pending_len(), 1);
+        // Separate pages and docs enqueue cleanly; viewport_first promotes to front.
+        scheduler.enqueue(&doc_a, PageIndex(1), false);
+        scheduler.enqueue(&doc_b, PageIndex(0), false);
+        scheduler.enqueue(&doc_b, PageIndex(0), true); // promote to front, dedup
+        assert_eq!(scheduler.pending_len(), 3);
+        {
+            let q = scheduler.queue.0.lock();
+            assert_eq!(q.pending[0].doc_id, doc_b.doc_id());
+        }
+        scheduler.cancel_doc(doc_a.doc_id());
+        assert_eq!(scheduler.pending_len(), 2); // doc_a in_flight + doc_b pending
+        scheduler.queue.0.lock().in_flight = None;
+        scheduler.clear_pending();
+        assert_eq!(scheduler.pending_len(), 0);
+    }
+
+    #[test]
+    fn dropped_weak_document_is_silently_skipped_by_worker() {
+        let doc = minimal_pdf();
+        let scheduler = StreamingOcrScheduler::new(
+            OcrConfig::default(),
+            ResourceLocator::new().with_models_dir(PathBuf::from("/nonexistent-rpg-ocr-test")),
+            ResourceLimits::default(),
+            None,
+        );
+        // Hold lock while enqueuing and dropping Arc so worker observes dead Weak.
+        {
+            let mut q = scheduler.queue.0.lock();
+            q.pending.push_back(OcrTask {
+                doc_id: doc.doc_id(),
+                doc: Arc::downgrade(&doc),
+                page: PageIndex(0),
+            });
+            q.queued_pages.insert((doc.doc_id(), PageIndex(0)));
+            drop(doc);
+            scheduler.queue.1.notify_one();
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while scheduler.pending_len() > 0 && Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(scheduler.pending_len(), 0);
+        assert!(
+            scheduler.poll_events().is_empty(),
+            "dead Weak task must be skipped silently without emitting Failed event"
+        );
     }
 }

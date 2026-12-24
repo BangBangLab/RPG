@@ -3,6 +3,7 @@
 //! into existing radio parent fields & `/AcroForm /DR /Font`, and cleanly deletes
 //! fields up multi-level `/Parent` chains while keeping `parent_patches` coherent.
 
+use crate::ap_font::ApFontSet;
 use crate::document::PdfDocument;
 use crate::error::PdfError;
 use crate::form_ap::{
@@ -19,12 +20,14 @@ use rpg_model::{FormFieldKind, FormWidget, PageIndex, Rotation};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Emit newly designed form widgets and remove deleted widgets via O(1) incremental update.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_form_design_incremental(
     doc: &PdfDocument,
     writer: &mut IncrementalWriter,
     new_widgets: &[FormWidget],
     deleted_widgets: &BTreeSet<(PageIndex, u32)>,
-    helv_font_id: u32,
+    updated_ap_objs: &BTreeSet<u32>,
+    fonts: &ApFontSet,
     page_patches: &mut BTreeMap<PageIndex, Vec<(Vec<u8>, PdfObj)>>,
     parent_patches: &mut BTreeMap<u32, Vec<(Vec<u8>, PdfObj)>>,
 ) -> Result<(), PdfError> {
@@ -36,8 +39,72 @@ pub(crate) fn emit_form_design_incremental(
     let mut new_root_fields: Vec<PdfObj> = Vec::new();
     let mut radio_groups: BTreeMap<String, Vec<&FormWidget>> = BTreeMap::new();
 
-    // Index existing radio parent field object numbers by field_id so newly added radio
-    // options join the existing parent instead of creating duplicate conflicting root fields.
+    for widget in new_widgets {
+        if matches!(widget.kind, FormFieldKind::Radio { .. }) {
+            radio_groups
+                .entry(widget.field_id.0.clone())
+                .or_default()
+                .push(widget);
+            continue;
+        }
+        let widget_id = emit_standalone_widget(doc, writer, widget, fonts)?;
+        page_added_refs
+            .entry(widget.page)
+            .or_default()
+            .push(PdfObj::Ref(widget_id, 0));
+        new_root_fields.push(PdfObj::Ref(widget_id, 0));
+    }
+
+    emit_radio_groups(
+        doc,
+        writer,
+        radio_groups,
+        &mut page_added_refs,
+        &mut new_root_fields,
+        parent_patches,
+    )?;
+
+    let (deleted_by_page, deleted_root_fields) =
+        delete_widgets_up_parent_chain(doc, deleted_widgets, parent_patches);
+
+    let mut touched_pages: BTreeSet<PageIndex> = page_added_refs.keys().copied().collect();
+    touched_pages.extend(deleted_by_page.keys().copied());
+    for page in touched_pages {
+        let Some(raw_page) = doc.syntax().pages().get(page.as_usize()) else {
+            return Err(PdfError::PageOutOfRange {
+                page,
+                total: doc.page_count(),
+            });
+        };
+        let empty_del = BTreeSet::new();
+        let del_set = deleted_by_page.get(&page).unwrap_or(&empty_del);
+        let add_refs = page_added_refs.get(&page).map(Vec::as_slice).unwrap_or(&[]);
+        patch_page_annots(raw_page.raw(), page, page_patches, del_set, add_refs);
+    }
+
+    patch_catalog_acroform(
+        doc,
+        writer,
+        &new_root_fields,
+        &deleted_root_fields,
+        updated_ap_objs,
+        fonts.helv_font_id,
+    )?;
+
+    Ok(())
+}
+
+fn emit_radio_groups(
+    doc: &PdfDocument,
+    writer: &mut IncrementalWriter,
+    radio_groups: BTreeMap<String, Vec<&FormWidget>>,
+    page_added_refs: &mut BTreeMap<PageIndex, Vec<PdfObj>>,
+    new_root_fields: &mut Vec<PdfObj>,
+    parent_patches: &mut BTreeMap<u32, Vec<(Vec<u8>, PdfObj)>>,
+) -> Result<(), PdfError> {
+    if radio_groups.is_empty() {
+        return Ok(());
+    }
     let mut existing_radio_parents: BTreeMap<String, u32> = BTreeMap::new();
     for existing in doc.form_widgets() {
         if matches!(existing.kind, FormFieldKind::Radio { .. })
@@ -48,24 +115,6 @@ pub(crate) fn emit_form_design_incremental(
                 .or_insert(pid);
         }
     }
-
-    // 1. Emit standalone new fields; group new Radio widgets by `field_id`.
-    for widget in new_widgets {
-        if matches!(widget.kind, FormFieldKind::Radio { .. }) {
-            radio_groups
-                .entry(widget.field_id.0.clone())
-                .or_default()
-                .push(widget);
-            continue;
-        }
-        let widget_id = emit_standalone_widget(doc, writer, widget, helv_font_id)?;
-        page_added_refs
-            .entry(widget.page)
-            .or_default()
-            .push(PdfObj::Ref(widget_id, 0));
-        new_root_fields.push(PdfObj::Ref(widget_id, 0));
-    }
-
     for (group_name, members) in radio_groups {
         let Some(first) = members.first() else {
             continue;
@@ -93,11 +142,9 @@ pub(crate) fn emit_form_design_incremental(
             set_dict_key(pe, b"Kids", PdfObj::Array(kids));
             continue;
         }
-
         let parent_id = writer.reserve_object_id();
         let mut kid_refs = Vec::with_capacity(members.len());
         let mut selected_val: Option<String> = None;
-
         for w in &members {
             if let FormFieldKind::Radio {
                 selected: Some(s), ..
@@ -112,7 +159,6 @@ pub(crate) fn emit_form_design_incremental(
                 .or_default()
                 .push(PdfObj::Ref(kid_id, 0));
         }
-
         let mut ff = FLAG_RADIO;
         if first.read_only {
             ff |= FLAG_READ_ONLY;
@@ -133,36 +179,6 @@ pub(crate) fn emit_form_design_incremental(
         writer.update_object(parent_id, 0, PdfObj::Dict(parent_entries));
         new_root_fields.push(PdfObj::Ref(parent_id, 0));
     }
-
-    // 2. Delete widgets and walk multi-level `/Parent` -> `/Kids` chains upward cleanly.
-    let (deleted_by_page, deleted_root_fields) =
-        delete_widgets_up_parent_chain(doc, deleted_widgets, parent_patches);
-
-    // 3. Patch page `/Annots` arrays composably.
-    let mut touched_pages: BTreeSet<PageIndex> = page_added_refs.keys().copied().collect();
-    touched_pages.extend(deleted_by_page.keys().copied());
-    for page in touched_pages {
-        let Some(raw_page) = doc.syntax().pages().get(page.as_usize()) else {
-            return Err(PdfError::PageOutOfRange {
-                page,
-                total: doc.page_count(),
-            });
-        };
-        let empty_del = BTreeSet::new();
-        let del_set = deleted_by_page.get(&page).unwrap_or(&empty_del);
-        let add_refs = page_added_refs.get(&page).map(Vec::as_slice).unwrap_or(&[]);
-        patch_page_annots(raw_page.raw(), page, page_patches, del_set, add_refs);
-    }
-
-    // 4. Patch or initialize Catalog `/AcroForm` (merging `/Helv` into existing `/DR /Font`!).
-    patch_catalog_acroform(
-        doc,
-        writer,
-        &new_root_fields,
-        &deleted_root_fields,
-        helv_font_id,
-    )?;
-
     Ok(())
 }
 
@@ -170,7 +186,7 @@ fn emit_standalone_widget(
     doc: &PdfDocument,
     writer: &mut IncrementalWriter,
     widget: &FormWidget,
-    helv_font_id: u32,
+    fonts: &ApFontSet,
 ) -> Result<u32, PdfError> {
     let metrics = doc.page_metrics(widget.page)?;
     let pdf_rect = metrics.transform().page_rect_to_pdf(widget.rect);
@@ -215,7 +231,37 @@ fn emit_standalone_widget(
     if let Some(p_ref) = page_ref {
         entries.push((b"P".to_vec(), p_ref));
     }
+    append_standalone_kind_entries(
+        writer,
+        widget,
+        &mut entries,
+        StandaloneWidgetSpec {
+            base_ff,
+            w,
+            h,
+            rot,
+            fonts,
+        },
+    );
+    Ok(writer.add_object(PdfObj::Dict(entries)))
+}
 
+struct StandaloneWidgetSpec<'a> {
+    base_ff: u32,
+    w: f32,
+    h: f32,
+    rot: Rotation,
+    fonts: &'a ApFontSet,
+}
+
+fn append_standalone_kind_entries(
+    writer: &mut IncrementalWriter,
+    widget: &FormWidget,
+    entries: &mut Vec<(Vec<u8>, PdfObj)>,
+    spec: StandaloneWidgetSpec<'_>,
+) {
+    let mut base_ff = spec.base_ff;
+    let (w, h, rot, fonts) = (spec.w, spec.h, spec.rot, spec.fonts);
     match &widget.kind {
         FormFieldKind::Text {
             value,
@@ -234,7 +280,7 @@ fn emit_standalone_widget(
             if let Some(limit) = max_len {
                 entries.push((b"MaxLen".to_vec(), PdfObj::Int(*limit as i64)));
             }
-            let ap_id = emit_text_widget_ap(writer, value, *multiline, w, h, rot, helv_font_id);
+            let ap_id = emit_text_widget_ap(writer, value, *multiline, w, h, rot, fonts);
             entries.push((
                 b"AP".to_vec(),
                 PdfObj::dict(vec![("N", PdfObj::Ref(ap_id, 0))]),
@@ -280,7 +326,7 @@ fn emit_standalone_widget(
             if !val.is_empty() {
                 entries.push((b"V".to_vec(), PdfObj::String(encode_utf16be(val))));
             }
-            let ap_id = emit_text_widget_ap(writer, val, false, w, h, rot, helv_font_id);
+            let ap_id = emit_text_widget_ap(writer, val, false, w, h, rot, fonts);
             entries.push((
                 b"AP".to_vec(),
                 PdfObj::dict(vec![("N", PdfObj::Ref(ap_id, 0))]),
@@ -289,8 +335,7 @@ fn emit_standalone_widget(
         FormFieldKind::SignaturePlaceholder { .. } => {
             entries.push((b"FT".to_vec(), PdfObj::name("Sig")));
             entries.push((b"Ff".to_vec(), PdfObj::Int(i64::from(base_ff))));
-            let ap_id =
-                emit_signature_placeholder_ap(writer, &widget.label, w, h, rot, helv_font_id);
+            let ap_id = emit_signature_placeholder_ap(writer, &widget.label, w, h, rot, fonts);
             entries.push((
                 b"AP".to_vec(),
                 PdfObj::dict(vec![("N", PdfObj::Ref(ap_id, 0))]),
@@ -298,8 +343,6 @@ fn emit_standalone_widget(
         }
         FormFieldKind::Radio { .. } => {}
     }
-
-    Ok(writer.add_object(PdfObj::Dict(entries)))
 }
 
 fn emit_radio_kid_widget(

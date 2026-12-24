@@ -141,6 +141,7 @@ fn strip_leading_xpacket(raw: &str) -> &str {
 }
 
 /// Audit Catalog `/Metadata`, `pdfaid` declaration, PDF/A-4 `rev`/`conformance`, and `/Info` sync.
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub(crate) fn audit_xmp_and_metadata(
     doc: &PdfDocument,
     target: PdfALevel,

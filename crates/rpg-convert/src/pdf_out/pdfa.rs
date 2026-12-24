@@ -82,6 +82,7 @@ pub struct PdfAExportReport {
 
 /// Draw sanitized Unicode text behind an opaque archival page raster (zero transparency).
 /// Anchors every word/vertical glyph directly at its display `CharBox` position to prevent drift.
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub(crate) fn draw_searchable_text_underlay(
     surface: &mut Surface<'_>,
     layer: &PageTextLayer,
@@ -230,6 +231,7 @@ pub(crate) fn draw_searchable_text_underlay(
 }
 
 /// Export an existing [`PdfDocument`] to a verified ISO 19005 PDF/A file at `output`.
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub fn export_pdf_to_pdfa(
     doc: &PdfDocument,
     opts: &PdfAExportOptions,

@@ -4,7 +4,7 @@ use crate::error::PdfError;
 use crate::links;
 use crate::outline;
 use crate::pdf_util::{decode_pdf_text_string, hayro_rect_to_pdf};
-use hayro_syntax::object::Dict;
+use hayro_syntax::object::{Dict, ObjectIdentifier};
 use hayro_syntax::page::Rotation as HayroRotation;
 use hayro_syntax::{LoadPdfError, Pdf, PdfData, PdfVersion};
 use rpg_io::{BackingMode, FileStamp, OpenPolicy, PdfBacking};
@@ -12,6 +12,7 @@ use rpg_model::{
     DocumentMetadata, OutlineNode, PageIndex, PageLink, PageMetrics, PdfALevel, ResourceLimits,
     Rotation, SecurityInfo,
 };
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +32,8 @@ pub struct PdfDocument {
     pdf: Arc<Pdf>,
     metadata: DocumentMetadata,
     metrics: Vec<PageMetrics>,
+    page_object_map: OnceLock<HashMap<ObjectIdentifier, PageIndex>>,
+    named_dests: OnceLock<outline::NamedDestMap>,
     outline: OnceLock<Vec<OutlineNode>>,
     security_info: OnceLock<SecurityInfo>,
     pdfa_level: OnceLock<Option<PdfALevel>>,
@@ -48,6 +51,17 @@ impl PdfDocument {
     ) -> Result<Self, PdfError> {
         let backing = PdfBacking::open(path, policy, limits)?;
         Self::from_backing(backing, password, limits)
+    }
+
+    /// Re-open a saved or externally modified PDF on disk using the same credentials
+    /// that unlocked this document, keeping passwords strictly inside `rpg-pdf`.
+    pub fn reopen_saved(
+        &self,
+        path: &Path,
+        policy: OpenPolicy,
+        limits: &ResourceLimits,
+    ) -> Result<Self, PdfError> {
+        Self::open(path, self.open_password.as_str(), policy, limits)
     }
 
     /// Open a PDF directly from an in-memory byte vector.
@@ -140,6 +154,8 @@ impl PdfDocument {
             pdf,
             metadata,
             metrics,
+            page_object_map: OnceLock::new(),
+            named_dests: OnceLock::new(),
             outline: OnceLock::new(),
             security_info: OnceLock::new(),
             pdfa_level: OnceLock::new(),
@@ -268,17 +284,41 @@ impl PdfDocument {
             })
     }
 
-    /// Lazily parsed document outline (bookmarks tree).
-    #[must_use]
-    pub fn outline(&self) -> &[OutlineNode] {
-        self.outline
-            .get_or_init(|| outline::extract_outline(&self.pdf, &self.metrics))
+    fn page_object_map(&self) -> &HashMap<ObjectIdentifier, PageIndex> {
+        self.page_object_map
+            .get_or_init(|| outline::build_page_object_map(&self.pdf))
     }
 
-    /// Extract interactive link annotations on a single page lazily.
+    fn named_dests(&self) -> &outline::NamedDestMap {
+        self.named_dests.get_or_init(|| {
+            outline::extract_named_dests(&self.pdf, self.page_object_map(), &self.metrics)
+        })
+    }
+
+    /// Lazily parsed document outline (bookmarks tree), including Named Destinations.
+    #[must_use]
+    pub fn outline(&self) -> &[OutlineNode] {
+        self.outline.get_or_init(|| {
+            outline::extract_outline(
+                &self.pdf,
+                self.page_object_map(),
+                self.named_dests(),
+                &self.metrics,
+            )
+        })
+    }
+
+    /// Extract interactive link annotations on a single page lazily (avoids parsing
+    /// page-object maps or Name Trees unless an internal/named destination link is present).
     pub fn page_links(&self, page: PageIndex) -> Result<Vec<PageLink>, PdfError> {
         let _ = self.page_metrics(page)?;
-        Ok(links::extract_page_links(&self.pdf, page, &self.metrics))
+        Ok(links::extract_page_links(
+            &self.pdf,
+            page,
+            || self.page_object_map(),
+            || self.named_dests(),
+            &self.metrics,
+        ))
     }
 
     /// Extract existing non-link, non-widget annotations on a single page lazily.

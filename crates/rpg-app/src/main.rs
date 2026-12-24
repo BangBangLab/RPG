@@ -7,7 +7,9 @@ mod canvas;
 mod chrome;
 mod commands;
 mod i18n;
+mod prefs;
 mod tab;
+mod tab_nav;
 mod theme;
 
 #[cfg(test)]

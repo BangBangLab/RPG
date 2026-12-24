@@ -5,8 +5,11 @@
 
 use crate::device::extract_page_text;
 use crate::error::TextError;
-use crate::search::search_page;
+use crate::search::{compile_search_regex, search_page_compiled};
 use lru::LruCache;
+
+/// Hard upper bound on total search hits per document query to prevent OOM on broad queries.
+const MAX_SEARCH_HITS: usize = 10_000;
 use parking_lot::{Mutex, RwLock};
 use rpg_model::{JobToken, PageIndex, PageTextLayer, ResourceLimits, SearchHit, SearchOptions};
 use rpg_pdf::PdfDocument;
@@ -157,7 +160,22 @@ impl TextIndex {
                 rpg_model::TextSource::Native,
             )));
         };
-        let layer = Arc::new(extract_page_text(&doc, page)?);
+        let layer = match extract_page_text(&doc, page) {
+            Ok(layer) => Arc::new(layer),
+            Err(err) => {
+                // Cache empty fallback layer on corrupt pages so UI frames never re-parse every frame.
+                let empty = Arc::new(PageTextLayer::empty(page, rpg_model::TextSource::Native));
+                self.cache.lock().put(page, Arc::clone(&empty));
+                let mut pages = self.plain_pages.write();
+                if let Some(slot) = pages.get_mut(page.as_usize())
+                    && slot.is_none()
+                {
+                    *slot = Some(String::new());
+                    self.indexed_count.fetch_add(1, Ordering::Release);
+                }
+                return Err(err);
+            }
+        };
         let plain = layer.plain_text();
         self.cache.lock().put(page, Arc::clone(&layer));
         let mut pages = self.plain_pages.write();
@@ -179,8 +197,8 @@ impl TextIndex {
         }
     }
 
-    /// Search across all document pages, using pre-indexed plain text to skip non-matching pages
-    /// quickly and extracting detailed highlight geometry only for pages that match.
+    /// Search across all document pages using one precompiled `Regex`, fast pre-indexed plain
+    /// text filtering for both literal and regex queries, and a hard `MAX_SEARCH_HITS` cap.
     pub fn search_document(
         &self,
         query: &str,
@@ -190,38 +208,34 @@ impl TextIndex {
         if query.is_empty() {
             return Ok(SearchResults::default());
         }
-        let needle_lower =
-            (!options.regex && !options.case_sensitive).then(|| query.to_lowercase());
+        let compiled = compile_search_regex(query, options)?;
         let mut hits = Vec::new();
         let mut scanned = 0usize;
 
         for i in 0..self.total_pages {
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || hits.len() >= MAX_SEARCH_HITS {
                 break;
             }
             scanned += 1;
             let page = PageIndex(i as u32);
 
-            // Fast negative filter when plain text is already indexed and query is literal.
+            // Fast pre-filter against already-indexed plain text (works for literal & regex alike).
             let may_match = {
                 let guard = self.plain_pages.read();
                 match guard.get(i).and_then(Option::as_deref) {
-                    Some(text) if !options.regex => {
-                        if let Some(low) = &needle_lower {
-                            text.to_lowercase().contains(low)
-                        } else {
-                            memchr::memmem::find(text.as_bytes(), query.as_bytes()).is_some()
-                        }
-                    }
-                    _ => true,
+                    Some(text) => compiled.is_match(text),
+                    None => true,
                 }
             };
             if !may_match {
                 continue;
             }
 
-            let layer = self.page_layer(page)?;
-            hits.extend(search_page(&layer, query, options)?);
+            let Ok(layer) = self.page_layer(page) else {
+                continue;
+            };
+            let remaining = MAX_SEARCH_HITS.saturating_sub(hits.len());
+            hits.extend(search_page_compiled(&layer, &compiled, remaining));
         }
 
         Ok(SearchResults {

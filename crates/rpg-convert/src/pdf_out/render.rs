@@ -96,6 +96,7 @@ fn stroke_rgb([r, g, b]: [u8; 3], width: f32) -> Option<Stroke> {
     })
 }
 
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 fn draw_op(
     surface: &mut Surface<'_>,
     op: &PageOp,

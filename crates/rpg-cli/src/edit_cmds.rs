@@ -57,8 +57,11 @@ pub(crate) fn cmd_inspect_blocks(args: &[String]) -> Result<()> {
                 serde_json::json!({
                     "id": b.id.0,
                     "rect": [b.rect.x0, b.rect.y0, b.rect.x1, b.rect.y1],
+                    "family": b.style.family.label(),
                     "font_size_pt": b.style.font_size_pt,
                     "bold": b.style.bold,
+                    "italic": b.style.italic,
+                    "run_count": b.runs.len(),
                     "text": b.text,
                 })
             })
@@ -107,13 +110,25 @@ pub(crate) fn cmd_inspect_blocks(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn cmd_edit_content(args: &[String]) -> Result<()> {
+struct EditContentOpts {
+    input: PathBuf,
+    out: PathBuf,
+    replace_specs: Vec<String>,
+    add_text_specs: Vec<String>,
+    add_img_specs: Vec<String>,
+    del_img_specs: Vec<String>,
+    style: TextBlockStyle,
+    password: String,
+    safe_io: bool,
+}
+
+fn parse_edit_content_opts(args: &[String]) -> Result<EditContentOpts> {
     let mut input: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
-    let mut replace_specs: Vec<String> = Vec::new();
-    let mut add_text_specs: Vec<String> = Vec::new();
-    let mut add_img_specs: Vec<String> = Vec::new();
-    let mut del_img_specs: Vec<String> = Vec::new();
+    let mut replace_specs = Vec::new();
+    let mut add_text_specs = Vec::new();
+    let mut add_img_specs = Vec::new();
+    let mut del_img_specs = Vec::new();
     let mut style = TextBlockStyle::default();
     let mut password = String::new();
     let mut safe_io = false;
@@ -150,8 +165,9 @@ pub(crate) fn cmd_edit_content(args: &[String]) -> Result<()> {
             }
             "--align" => {
                 let raw = next_arg(args, &mut i, "--align")?;
-                style.align = TextAlign::parse_label(&raw)
-                    .with_context(|| format!("unknown --align `{raw}` (use left|center|right)"))?;
+                style.align = TextAlign::parse_label(&raw).with_context(|| {
+                    format!("unknown --align `{raw}` (use left|center|right|justify)")
+                })?;
             }
             "--password" => password = next_arg(args, &mut i, "--password")?,
             "--safe-io" => safe_io = true,
@@ -166,43 +182,50 @@ pub(crate) fn cmd_edit_content(args: &[String]) -> Result<()> {
         i += 1;
     }
 
-    let input = input.context(
-        "usage: rpg-cli edit-content <in.pdf> --out <out.pdf> [--replace-text P:x0,y0,x1,y1=TEXT] [--add-text ...] [--add-image P:img.png@x0,y0,x1,y1]",
-    )?;
-    let out = out.context("missing required --out <out.pdf>")?;
-    let limits = ResourceLimits::default();
-    let doc = open_pdf(&input, &password, safe_io, &limits)?;
+    Ok(EditContentOpts {
+        input: input.context(
+            "usage: rpg-cli edit-content <in.pdf> --out <out.pdf> [--replace-text P:x0,y0,x1,y1=TEXT] [--add-text ...] [--add-image P:img.png@x0,y0,x1,y1]",
+        )?,
+        out: out.context("missing required --out <out.pdf>")?,
+        replace_specs,
+        add_text_specs,
+        add_img_specs,
+        del_img_specs,
+        style,
+        password,
+        safe_io,
+    })
+}
 
+fn build_content_edits(opts: &EditContentOpts) -> Result<PageContentEdits> {
     let mut edits = PageContentEdits::default();
     let mut next_id = 1u64;
 
-    for raw in replace_specs {
-        let (page, rect, text) = parse_page_rect_text(&raw)?;
-        edits.text_blocks.push(EditableTextBlock {
-            id: ContentEditId(next_id),
+    for raw in &opts.replace_specs {
+        let (page, rect, text) = parse_page_rect_text(raw)?;
+        edits.text_blocks.push(EditableTextBlock::new_plain(
+            ContentEditId(next_id),
             page,
             rect,
-            orig_rect: Some(rect),
+            Some(rect),
             text,
-            style,
-            deleted: false,
-        });
+            opts.style,
+        ));
         next_id += 1;
     }
-    for raw in add_text_specs {
-        let (page, rect, text) = parse_page_rect_text(&raw)?;
-        edits.text_blocks.push(EditableTextBlock {
-            id: ContentEditId(next_id),
+    for raw in &opts.add_text_specs {
+        let (page, rect, text) = parse_page_rect_text(raw)?;
+        edits.text_blocks.push(EditableTextBlock::new_plain(
+            ContentEditId(next_id),
             page,
             rect,
-            orig_rect: None,
+            None,
             text,
-            style,
-            deleted: false,
-        });
+            opts.style,
+        ));
         next_id += 1;
     }
-    for raw in add_img_specs {
+    for raw in &opts.add_img_specs {
         let (page_str, rest) = raw
             .split_once(':')
             .with_context(|| format!("expected PAGE:IMG_PATH@x0,y0,x1,y1, got `{raw}`"))?;
@@ -234,17 +257,15 @@ pub(crate) fn cmd_edit_content(args: &[String]) -> Result<()> {
         });
         next_id += 1;
     }
-    for raw in del_img_specs {
+    for raw in &opts.del_img_specs {
         let (page_str, rect_str) = raw
             .split_once(':')
             .with_context(|| format!("expected PAGE:x0,y0,x1,y1, got `{raw}`"))?;
-        let page = parse_1based_page(page_str)?;
-        let rect = parse_rect(rect_str)?;
         edits.images.push(EditableImage {
             id: ContentEditId(next_id),
-            page,
-            rect,
-            orig_rect: Some(rect),
+            page: parse_1based_page(page_str)?,
+            rect: parse_rect(rect_str)?,
+            orig_rect: Some(parse_rect(rect_str)?),
             orig_xobj_name: None,
             replacement_bytes: None,
             rotation_deg: 0,
@@ -253,8 +274,15 @@ pub(crate) fn cmd_edit_content(args: &[String]) -> Result<()> {
         });
         next_id += 1;
     }
+    Ok(edits)
+}
 
-    let (report, _) = apply_content_edits(&doc, &edits, &out, None)?;
+pub(crate) fn cmd_edit_content(args: &[String]) -> Result<()> {
+    let opts = parse_edit_content_opts(args)?;
+    let limits = ResourceLimits::default();
+    let doc = open_pdf(&opts.input, &opts.password, opts.safe_io, &limits)?;
+    let edits = build_content_edits(&opts)?;
+    let (report, _) = apply_content_edits(&doc, &edits, &opts.out, None)?;
     println!(
         "Edited {} page(s) (stripped {} text ops / {} images, wrote {} text blocks / {} images) -> {}",
         report.pages_touched,
@@ -262,11 +290,12 @@ pub(crate) fn cmd_edit_content(args: &[String]) -> Result<()> {
         report.image_ops_stripped,
         report.text_blocks_written,
         report.images_written,
-        out.display()
+        opts.out.display()
     );
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub(crate) fn cmd_design_form(args: &[String]) -> Result<()> {
     let mut input: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;

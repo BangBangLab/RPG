@@ -3,7 +3,7 @@
 //! 2. Host OpenSSL (`openssl cms -verify`, test-only external Oracle)
 //! 3. Host Poppler `pdfsig` (test-only external Oracle)
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-
+#![allow(clippy::too_many_lines)]
 use krilla::Document as KrillaDoc;
 use krilla::geom::Point as KPoint;
 use krilla::text::Font as KFont;
@@ -737,4 +737,235 @@ fn countersigning_two_signers_and_signing_aes256_encrypted_pdf() {
     decrypt_pdf(&es_doc, "master-owner", &dec_after_sign, None).unwrap();
     let dec_doc = PdfDocument::open(&dec_after_sign, "", OpenPolicy::Auto, &limits).unwrap();
     assert!(!dec_doc.is_encrypted());
+}
+
+#[test]
+fn empty_user_password_permissions_owner_verification_and_incremental_save() {
+    let dir = tempdir().unwrap();
+    let base_pdf = dir.path().join("base.pdf");
+    make_sample_pdf(
+        &base_pdf,
+        "Permission-Only Encrypted PDF",
+        "Opens without a user password while enforcing /P permissions and owner password checks.",
+    );
+    let limits = ResourceLimits::default();
+    let base_doc = PdfDocument::open(&base_pdf, "", OpenPolicy::Auto, &limits).unwrap();
+
+    for (algo, tag) in [
+        (EncryptionAlgorithm::Aes256, "aes256"),
+        (EncryptionAlgorithm::Aes128, "aes128"),
+    ] {
+        let enc_pdf = dir.path().join(format!("perm_only_{tag}.pdf"));
+        let policy = EncryptPolicy {
+            user_password: String::new(),
+            owner_password: "owner-only-secret".to_owned(),
+            algorithm: algo,
+            permissions: PdfPermissions {
+                print_low: true,
+                annotate_forms: true,
+                ..PdfPermissions::read_only()
+            },
+            encrypt_metadata: true,
+        };
+        encrypt_pdf(&base_doc, &policy, None, &enc_pdf, None).unwrap();
+
+        // Opening with empty user password must still report encrypted + enforce /P permissions.
+        let user_doc = PdfDocument::open(&enc_pdf, "", OpenPolicy::Auto, &limits).unwrap();
+        let sec = user_doc.security_info();
+        assert!(sec.encrypted, "{tag}: must be reported as encrypted");
+        assert!(!sec.has_user_password, "{tag}: user password is empty");
+        assert!(
+            !sec.unlocked_as_owner,
+            "{tag}: empty password must NOT unlock owner rights"
+        );
+        assert_eq!(sec.algorithm, Some(algo));
+        assert!(sec.can_print());
+        assert!(sec.can_annotate());
+        assert!(!sec.can_modify());
+        assert!(!sec.can_copy());
+
+        // Wrong owner password must be rejected by decrypt_pdf even when user_password == "".
+        let bad_dec = dir.path().join(format!("bad_dec_{tag}.pdf"));
+        let err = decrypt_pdf(&user_doc, "wrong-owner-pw", &bad_dec, None).unwrap_err();
+        assert!(
+            matches!(err, PdfError::PasswordRequired),
+            "{tag}: wrong owner password must return PasswordRequired, got {err:?}"
+        );
+        assert!(!bad_dec.exists());
+
+        // Incremental save on an empty-user-password PDF must succeed and preserve encryption.
+        let inc_pdf = dir.path().join(format!("inc_{tag}.pdf"));
+        let note = Annotation {
+            id: AnnotId(901),
+            pdf_obj_num: None,
+            page: PageIndex(0),
+            kind: AnnotationKind::StickyNote,
+            rect: PageRect::new(72.0, 200.0, 96.0, 224.0),
+            color: AnnotColor::HIGHLIGHT_YELLOW,
+            author: "Tester".into(),
+            contents: format!("Note on {tag}"),
+            modified: String::new(),
+        };
+        let notes = [note];
+        let bundle = IncrementalBundle {
+            annotations: &notes,
+            ..IncrementalBundle::default()
+        };
+        bundle.save_to(&user_doc, &inc_pdf, None).unwrap();
+        let inc_doc = PdfDocument::open(&inc_pdf, "", OpenPolicy::Auto, &limits).unwrap();
+        assert!(inc_doc.security_info().encrypted);
+        assert!(!inc_doc.security_info().unlocked_as_owner);
+        assert!(!inc_doc.page_annotations(PageIndex(0)).unwrap().is_empty());
+
+        // Opening with the real owner password unlocks full permissions and allows decryption.
+        let owner_doc =
+            PdfDocument::open(&enc_pdf, "owner-only-secret", OpenPolicy::Auto, &limits).unwrap();
+        assert!(owner_doc.security_info().unlocked_as_owner);
+        assert!(owner_doc.security_info().can_modify());
+
+        let dec_pdf = dir.path().join(format!("dec_{tag}.pdf"));
+        decrypt_pdf(&user_doc, "owner-only-secret", &dec_pdf, None).unwrap();
+        let plain_doc = PdfDocument::open(&dec_pdf, "", OpenPolicy::Auto, &limits).unwrap();
+        assert!(!plain_doc.is_encrypted());
+    }
+}
+
+#[test]
+fn sign_existing_unsigned_signature_placeholder_updates_in_place_without_duplicate_t() {
+    use rpg_model::{FormFieldId, FormFieldKind, FormWidget};
+
+    let dir = tempdir().unwrap();
+    let base_pdf = dir.path().join("base.pdf");
+    make_sample_pdf(
+        &base_pdf,
+        "Approval Form",
+        "Contains one unsigned signature placeholder.",
+    );
+    let limits = ResourceLimits::default();
+    let base_doc = PdfDocument::open(&base_pdf, "", OpenPolicy::Auto, &limits).unwrap();
+
+    // 1. Add an unsigned SignaturePlaceholder via Form Designer incremental save.
+    let with_slot_pdf = dir.path().join("with_slot.pdf");
+    let placeholder = FormWidget {
+        field_id: FormFieldId("ApproverSig".to_owned()),
+        label: "Approver Signature".to_owned(),
+        page: PageIndex(0),
+        rect: PageRect::new(320.0, 660.0, 540.0, 720.0),
+        kind: FormFieldKind::SignaturePlaceholder { signed: false },
+        read_only: false,
+        required: true,
+        widget_obj_num: 0,
+        parent_obj_num: None,
+        draft_id: Some(1),
+    };
+    let new_widgets = [placeholder];
+    let bundle = IncrementalBundle {
+        new_form_widgets: &new_widgets,
+        ..IncrementalBundle::default()
+    };
+    bundle.save_to(&base_doc, &with_slot_pdf, None).unwrap();
+
+    let slot_doc = PdfDocument::open(&with_slot_pdf, "", OpenPolicy::Auto, &limits).unwrap();
+    let widgets = slot_doc.form_widgets();
+    let slot_widget = widgets
+        .iter()
+        .find(|w| w.field_id.0 == "ApproverSig")
+        .expect("unsigned placeholder must round-trip");
+    assert!(matches!(
+        slot_widget.kind,
+        FormFieldKind::SignaturePlaceholder { signed: false }
+    ));
+    let orig_obj = slot_widget.widget_obj_num;
+    assert_ne!(orig_obj, 0);
+
+    // 2. Sign targeting the existing unsigned widget in-place.
+    let (p12, _id) = generate_self_signed_pkcs12(
+        &SelfSignedCertParams {
+            common_name: "InPlace Signer".to_owned(),
+            organization: Some("RPG".to_owned()),
+            country: Some("US".to_owned()),
+            validity_days: 365,
+            algorithm: KeyAlgorithm::P256,
+        },
+        "pw123",
+    )
+    .unwrap();
+    let id = SigningIdentity::from_pkcs12_bytes(&p12, "pw123").unwrap();
+    let signed_pdf = dir.path().join("signed_in_place.pdf");
+    let opts = SignOptions {
+        sub_filter: SignatureSubFilter::EtsiCadesDetached,
+        appearance: SignatureAppearance {
+            visible: true,
+            page: slot_widget.page,
+            rect: slot_widget.rect,
+            reason: Some("Final approval".to_owned()),
+            location: Some("HQ".to_owned()),
+            contact_info: None,
+        },
+        field_name: "ApproverSig".to_owned(),
+        existing_widget_obj: Some(orig_obj),
+        ..SignOptions::default()
+    };
+    sign_pdf(&slot_doc, &id, &opts, &signed_pdf, None).unwrap();
+
+    // 3. Assert ZERO duplicate /T in /AcroForm /Fields, original widget carries /V and /F 132,
+    //    and cryptographic verification succeeds!
+    let ldoc = lopdf::Document::load(&signed_pdf).unwrap();
+    let cat_ref = ldoc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    let cat = ldoc.get_object(cat_ref).unwrap().as_dict().unwrap();
+    let af = match cat.get(b"AcroForm").unwrap() {
+        lopdf::Object::Reference(r) => ldoc.get_object(*r).unwrap().as_dict().unwrap(),
+        lopdf::Object::Dictionary(d) => d,
+        other => panic!("unexpected AcroForm: {other:?}"),
+    };
+    let fields = af.get(b"Fields").unwrap().as_array().unwrap();
+    let mut approver_objs = Vec::new();
+    for item in fields {
+        if let Ok(r) = item.as_reference()
+            && let Ok(d) = ldoc.get_object(r).and_then(lopdf::Object::as_dict)
+            && let Ok(raw) = d.get(b"T").and_then(lopdf::Object::as_str)
+        {
+            let name = if raw.starts_with(&[0xFE, 0xFF]) {
+                let u16s: Vec<u16> = raw[2..]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_be_bytes)
+                    .collect();
+                String::from_utf16_lossy(&u16s)
+            } else {
+                String::from_utf8_lossy(raw).into_owned()
+            };
+            if name == "ApproverSig" {
+                approver_objs.push(r.0);
+            }
+        }
+    }
+    assert_eq!(
+        fields.len(),
+        1,
+        "must not append a duplicate AcroForm field"
+    );
+    assert_eq!(
+        approver_objs,
+        vec![orig_obj],
+        "must update existing unsigned widget in-place with zero duplicate /T entries"
+    );
+    let updated_dict = ldoc.get_object((orig_obj, 0)).unwrap().as_dict().unwrap();
+    assert!(
+        updated_dict.get(b"V").is_ok(),
+        "original widget must now reference signature value /V"
+    );
+    assert_eq!(
+        updated_dict.get(b"F").unwrap().as_i64().unwrap(),
+        132,
+        "signed widget must set Print|Locked (/F 132)"
+    );
+
+    let signed_doc = PdfDocument::open(&signed_pdf, "", OpenPolicy::Auto, &limits).unwrap();
+    let verified = verify_signatures(&signed_doc, &TrustStore::empty()).unwrap();
+    assert_eq!(verified.len(), 1);
+    assert_eq!(verified[0].field_name, "ApproverSig");
+    assert_eq!(verified[0].integrity, IntegrityStatus::Valid);
 }

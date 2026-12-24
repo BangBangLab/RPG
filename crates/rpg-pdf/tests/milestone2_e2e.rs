@@ -5,7 +5,7 @@
 //! 4. Interactive AcroForm (Text, Checkbox, Radio, Choice) O(1) incremental fill round-trip
 //! 5. Page Organizer (merge with bookmarks, split, structural rewrite, image insert, O(1) rotate)
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-
+#![allow(clippy::too_many_lines)]
 use flate2::{Compression, write::ZlibEncoder};
 use image::{ImageBuffer, Rgba};
 use lopdf::{Document as LopdfDoc, Object, Stream, StringFormat, dictionary};

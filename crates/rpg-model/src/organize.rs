@@ -178,14 +178,22 @@ impl PagePlan {
         );
     }
 
-    /// Insert an image page at `pos`.
+    /// Insert an image page at `pos` (preserves caller's exact aspect ratio down to ISO 32000 3pt min).
     pub fn insert_image(&mut self, pos: usize, width_pt: f32, height_pt: f32, bytes: Arc<[u8]>) {
         let at = pos.min(self.entries.len());
         self.entries.insert(
             at,
             PagePlanEntry::InsertedImage {
-                width_pt: width_pt.max(72.0),
-                height_pt: height_pt.max(72.0),
+                width_pt: if width_pt.is_finite() {
+                    width_pt.max(3.0)
+                } else {
+                    595.28
+                },
+                height_pt: if height_pt.is_finite() {
+                    height_pt.max(3.0)
+                } else {
+                    841.89
+                },
                 image_bytes: bytes,
             },
         );

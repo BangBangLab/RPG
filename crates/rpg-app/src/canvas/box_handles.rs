@@ -4,42 +4,67 @@
 
 use crate::tab::BoxHandle;
 use eframe::egui::{self, Color32, CursorIcon, Pos2, Rect, Stroke, StrokeKind, Vec2};
-use rpg_model::PageRect;
+use rpg_model::{PageRect, Rotation};
 
 const HANDLE_RADIUS: f32 = 4.2;
 const SMALL_BOX_THRESHOLD_PX: f32 = 28.0;
 
-/// Draw a solid or dashed rectangle around an editable object or form widget.
+/// Draw a solid or dashed rectangle around an editable object or form widget,
+/// clipping dashed edge spans to `painter.clip_rect()` to stay strictly O(visible).
 pub(crate) fn paint_dashed_rect(painter: &egui::Painter, rect: Rect, stroke: Stroke, dashed: bool) {
     if !dashed {
         painter.rect_stroke(rect, 1u8, stroke, StrokeKind::Outside);
         return;
     }
+    let clip = painter.clip_rect().expand(2.0);
+    if !rect.intersects(clip) {
+        return;
+    }
     let dash = 5.0f32;
     let gap = 3.5f32;
-    for (a, b) in [
-        (rect.left_top(), rect.right_top()),
-        (rect.right_top(), rect.right_bottom()),
-        (rect.right_bottom(), rect.left_bottom()),
-        (rect.left_bottom(), rect.left_top()),
-    ] {
-        let delta = b - a;
-        let len = delta.length();
-        if len < 1.0 {
-            continue;
+    let step = dash + gap;
+    let draw_h = |y: f32| {
+        if y < clip.min.y || y > clip.max.y {
+            return;
         }
-        let dir = delta / len;
-        let mut t = 0.0f32;
-        while t < len {
-            let t1 = (t + dash).min(len);
-            painter.line_segment([a + dir * t, a + dir * t1], stroke);
-            t += dash + gap;
+        let x0 = rect.min.x.max(clip.min.x);
+        let x1 = rect.max.x.min(clip.max.x);
+        let mut x = x0;
+        while x < x1 {
+            painter.line_segment([Pos2::new(x, y), Pos2::new((x + dash).min(x1), y)], stroke);
+            x += step;
         }
-    }
+    };
+    let draw_v = |x: f32| {
+        if x < clip.min.x || x > clip.max.x {
+            return;
+        }
+        let y0 = rect.min.y.max(clip.min.y);
+        let y1 = rect.max.y.min(clip.max.y);
+        let mut y = y0;
+        while y < y1 {
+            painter.line_segment([Pos2::new(x, y), Pos2::new(x, (y + dash).min(y1))], stroke);
+            y += step;
+        }
+    };
+    draw_h(rect.min.y);
+    draw_h(rect.max.y);
+    draw_v(rect.min.x);
+    draw_v(rect.max.x);
 }
 
 /// Paint corner & (when room permits) edge resize handles around a selected box.
 pub(crate) fn paint_resize_handles(painter: &egui::Painter, sr: Rect, color: Color32) {
+    paint_resize_handles_with_fill(painter, sr, color, Color32::WHITE);
+}
+
+/// Paint corner & edge resize handles with a paper-aware interior fill (`cp.handle_fill`).
+pub(crate) fn paint_resize_handles_with_fill(
+    painter: &egui::Painter,
+    sr: Rect,
+    stroke_color: Color32,
+    fill_color: Color32,
+) {
     let small = sr.width().min(sr.height()) < SMALL_BOX_THRESHOLD_PX;
     let r = if small { 3.2 } else { HANDLE_RADIUS };
     for (handle, pos) in box_handle_positions(sr) {
@@ -47,8 +72,8 @@ pub(crate) fn paint_resize_handles(painter: &egui::Painter, sr: Rect, color: Col
             continue;
         }
         let hr = Rect::from_center_size(pos, Vec2::splat(r * 2.0));
-        painter.rect_filled(hr, 1u8, Color32::WHITE);
-        painter.rect_stroke(hr, 1u8, Stroke::new(1.3, color), StrokeKind::Inside);
+        painter.rect_filled(hr, 1u8, fill_color);
+        painter.rect_stroke(hr, 1u8, Stroke::new(1.3, stroke_color), StrokeKind::Inside);
     }
 }
 
@@ -105,6 +130,57 @@ pub(crate) fn handle_cursor(h: BoxHandle) -> CursorIcon {
         BoxHandle::Top | BoxHandle::Bottom => CursorIcon::ResizeVertical,
         BoxHandle::Left | BoxHandle::Right => CursorIcon::ResizeHorizontal,
     }
+}
+
+/// Convert a screen-space handle under `rot` into canonical unrotated page-space handle.
+pub(crate) const fn unrotate_box_handle(h: BoxHandle, rot: Rotation) -> BoxHandle {
+    match rot {
+        Rotation::Deg0 => h,
+        Rotation::Deg90 => match h {
+            BoxHandle::Move => BoxHandle::Move,
+            BoxHandle::TopLeft => BoxHandle::BottomLeft,
+            BoxHandle::Top => BoxHandle::Left,
+            BoxHandle::TopRight => BoxHandle::TopLeft,
+            BoxHandle::Right => BoxHandle::Top,
+            BoxHandle::BottomRight => BoxHandle::TopRight,
+            BoxHandle::Bottom => BoxHandle::Right,
+            BoxHandle::BottomLeft => BoxHandle::BottomRight,
+            BoxHandle::Left => BoxHandle::Bottom,
+        },
+        Rotation::Deg180 => match h {
+            BoxHandle::Move => BoxHandle::Move,
+            BoxHandle::TopLeft => BoxHandle::BottomRight,
+            BoxHandle::Top => BoxHandle::Bottom,
+            BoxHandle::TopRight => BoxHandle::BottomLeft,
+            BoxHandle::Right => BoxHandle::Left,
+            BoxHandle::BottomRight => BoxHandle::TopLeft,
+            BoxHandle::Bottom => BoxHandle::Top,
+            BoxHandle::BottomLeft => BoxHandle::TopRight,
+            BoxHandle::Left => BoxHandle::Right,
+        },
+        Rotation::Deg270 => match h {
+            BoxHandle::Move => BoxHandle::Move,
+            BoxHandle::TopLeft => BoxHandle::TopRight,
+            BoxHandle::Top => BoxHandle::Right,
+            BoxHandle::TopRight => BoxHandle::BottomRight,
+            BoxHandle::Right => BoxHandle::Bottom,
+            BoxHandle::BottomRight => BoxHandle::BottomLeft,
+            BoxHandle::Bottom => BoxHandle::Left,
+            BoxHandle::BottomLeft => BoxHandle::TopLeft,
+            BoxHandle::Left => BoxHandle::Top,
+        },
+    }
+}
+
+/// Convert a page-space handle into its screen-space visual handle under `rot`.
+pub(crate) const fn rotate_box_handle(h: BoxHandle, rot: Rotation) -> BoxHandle {
+    let inv = match rot {
+        Rotation::Deg0 => Rotation::Deg0,
+        Rotation::Deg90 => Rotation::Deg270,
+        Rotation::Deg180 => Rotation::Deg180,
+        Rotation::Deg270 => Rotation::Deg90,
+    };
+    unrotate_box_handle(h, inv)
 }
 
 /// Safe clamp that never panics even when `min > max`.

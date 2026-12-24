@@ -1,59 +1,89 @@
-//! Rich structured per-page extraction for format conversion (`rpg-convert`).
+//! Rich structured per-page extraction for format conversion (`rpg-convert`) and
+//! Acrobat-grade WYSIWYG paragraph inspection (`crate::editable`).
 //!
-//! Captures font style (bold, italic, monospace, size, RGB color), vector rules
-//! (table borders and horizontal dividers), embedded raster images, and links
-//! without slowing down the fast [`crate::extract_page_text`] reading/search path.
+//! Captures exact PDF `/Resources /Font` metadata (family, weight, italic, base font,
+//! resource key, `Tc`, `Ts`, `3 Tr` OCR flag), RGB color, vector rules, embedded raster
+//! images, and links without slowing down [`crate::extract_page_text`].
 
 mod collector;
+mod collector_util;
 mod lines;
 
 use crate::error::TextError;
 use collector::StructuredCollector;
+use hayro_interpret::font::{FontData, FontQuery};
 use hayro_interpret::{
     Context, InterpreterCache, InterpreterSettings, RenderContent, interpret_page,
 };
 use kurbo::{Affine, Rect};
 use lines::assemble_styled_lines;
-use rpg_model::{PageIndex, PageLink, PageRect, ResourceLimits};
-use rpg_pdf::PdfDocument;
+pub(crate) use lines::is_cjk;
+use rpg_io::fallback_font_face;
+use rpg_model::{PageIndex, PageLink, PageRect, ResourceLimits, TextFontFamily};
+use rpg_pdf::{PdfDocument, extract_page_text_op_meta};
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 /// Visual typography style of a [`StyledSpan`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SpanStyle {
+    /// Classified logical typeface family (`Sans` / `Serif` / `Mono`).
+    pub family: TextFontFamily,
+    /// Numeric font weight (`100..=900`; `>= 600` sets `bold`).
+    pub weight: u16,
     /// Bold weight or synthetic bold stroke.
     pub bold: bool,
     /// Italic / oblique posture.
     pub italic: bool,
-    /// Fixed-pitch / monospace typeface.
+    /// Fixed-pitch / monospace typeface (`family == TextFontFamily::Mono`).
     pub monospace: bool,
     /// Effective font size in PDF points.
     pub font_size_pt: f32,
     /// Foreground sRGB color `[r, g, b]`.
     pub color_rgb: [u8; 3],
+    /// Original PDF page `/Resources /Font` key (`Some("F1")`) for Tier-1 reuse.
+    pub source_font_key: Option<String>,
+    /// Original PDF `/BaseFont` name (e.g. `"TimesNewRomanPS-BoldMT"`).
+    pub source_base_font: Option<String>,
+    /// Character spacing (`Tc`) in PDF points.
+    pub char_spacing_pt: f32,
+    /// Vertical baseline shift (`Ts`) in PDF points.
+    pub baseline_shift_pt: f32,
+    /// `true` when emitted with PDF `3 Tr` invisible OCR text rendering mode.
+    pub is_invisible_ocr: bool,
 }
 
 impl Default for SpanStyle {
     fn default() -> Self {
         Self {
+            family: TextFontFamily::Sans,
+            weight: 400,
             bold: false,
             italic: false,
             monospace: false,
             font_size_pt: 11.0,
             color_rgb: [0, 0, 0],
+            source_font_key: None,
+            source_base_font: None,
+            char_spacing_pt: 0.0,
+            baseline_shift_pt: 0.0,
+            is_invisible_ocr: false,
         }
     }
 }
 
 impl SpanStyle {
     pub(super) fn compatible_with(&self, other: &Self) -> bool {
-        self.bold == other.bold
+        self.family == other.family
+            && self.bold == other.bold
             && self.italic == other.italic
             && self.monospace == other.monospace
+            && self.is_invisible_ocr == other.is_invisible_ocr
+            && self.source_font_key == other.source_font_key
             && (self.font_size_pt - other.font_size_pt).abs() <= 0.75
             && self.color_rgb == other.color_rgb
+            && (self.baseline_shift_pt - other.baseline_shift_pt).abs() <= 0.4
     }
 }
 
@@ -144,6 +174,32 @@ pub struct StructuredPage {
     pub is_likely_scanned: bool,
 }
 
+fn text_interpreter_settings() -> InterpreterSettings {
+    InterpreterSettings {
+        render_content: RenderContent::PAGE,
+        cmap_resolver: Arc::new(hayro_cmap::load_embedded),
+        font_resolver: Arc::new(|query| match query {
+            FontQuery::Standard(std_font) => Some(std_font.get_font_data()),
+            FontQuery::Fallback(fb) => {
+                let is_cjk = fb.character_collection.is_some();
+                if (is_cjk || fb.is_fixed_pitch || fb.is_bold || fb.is_serif || fb.is_italic)
+                    && let Some((bytes, idx)) = fallback_font_face(
+                        is_cjk,
+                        fb.is_serif,
+                        fb.is_fixed_pitch,
+                        fb.is_bold,
+                        fb.is_italic,
+                    )
+                {
+                    return Some((Arc::clone(bytes) as FontData, idx));
+                }
+                Some(fb.pick_standard_font().get_font_data())
+            }
+        }),
+        ..InterpreterSettings::default()
+    }
+}
+
 /// Extract styled text lines, vector rules, optional embedded images, and links from one page.
 pub fn extract_page_structured(
     doc: &PdfDocument,
@@ -153,6 +209,12 @@ pub fn extract_page_structured(
 ) -> Result<StructuredPage, TextError> {
     let metrics = doc.page_metrics(page)?;
     let links = doc.page_links(page).unwrap_or_default();
+    let mut op_metas = extract_page_text_op_meta(doc, page).unwrap_or_default();
+    op_metas.sort_by(|a, b| {
+        a.is_invisible_ocr
+            .cmp(&b.is_invisible_ocr)
+            .then_with(|| a.baseline_pt.y.total_cmp(&b.baseline_pt.y))
+    });
     let pdf = doc.syntax();
     let Some(raw_page) = pdf.pages().get(page.as_usize()) else {
         return Err(TextError::Pdf(rpg_pdf::PdfError::PageOutOfRange {
@@ -163,11 +225,7 @@ pub fn extract_page_structured(
     let max_pixels = limits.max_page_pixels.min(4_000_000);
 
     let (glyphs, rules, images, has_images, image_area) = catch_unwind(AssertUnwindSafe(|| {
-        let settings = InterpreterSettings {
-            render_content: RenderContent::PAGE,
-            cmap_resolver: Arc::new(hayro_cmap::load_embedded),
-            ..InterpreterSettings::default()
-        };
+        let settings = text_interpreter_settings();
         let cache = InterpreterCache::new();
         let init = raw_page.initial_transform(true);
         let [a, b, c, d, e, f] = init.as_coeffs();
@@ -195,6 +253,7 @@ pub fn extract_page_structured(
             has_images: false,
             image_area: 0.0,
             font_style_cache: HashMap::new(),
+            op_metas: &op_metas,
         };
         interpret_page(raw_page, &mut context, &mut collector);
         (

@@ -1,19 +1,22 @@
-//! Shared page surface, multi-LOD tile rendering, neighbor prefetching,
-//! and rotated thumbnail painting reused by canvas, sidebar, and organizer.
+//! Shared page surface, multi-LOD tile rendering, and neighbor prefetching.
 
-use crate::canvas::layout::PlacedPage;
+use super::render_util::{draw_cached_or_upload, draw_rotated_image};
+use crate::canvas::layout::{PlacedPage, page_rect_to_screen_rot, screen_to_page_rot};
 use crate::canvas::tiles::TexturePool;
 use crate::i18n::Locale;
 use crate::tab::DocumentTab;
-use crate::theme::Palette;
-use eframe::egui::{self, Color32, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
-use rpg_model::{DocRevision, PageIndex, PixelRect, Rotation};
-use rpg_pdf::PdfDocument;
+use crate::theme::{CanvasPalette, Palette};
+use eframe::egui::{self, Color32, Painter, Rect, Stroke, StrokeKind, Vec2};
+use rpg_model::{DocRevision, PageIndex, PageMetrics, PageRect, PixelRect, Rotation};
 use rpg_render::{
     DEFAULT_TILE_SIZE, RenderPriority, RenderRequest, RenderScheduler, RenderTheme, TileGrid,
     TileKey,
 };
 use std::sync::Arc;
+
+pub(crate) use super::render_util::{
+    ThumbnailSpec, draw_or_enqueue_thumbnail, paint_page_error_placeholder,
+};
 
 /// Shared rendering environment threaded across canvas, sidebar, and page organizer.
 pub(crate) struct RenderEnv<'a> {
@@ -28,14 +31,25 @@ pub(crate) struct RenderEnv<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct SurfaceFrame {
     pub area: Rect,
-    pub dpr: f32,
     pub phys_scale: f32,
     pub scale_milli: u32,
     pub rev: DocRevision,
     pub generation: u64,
 }
 
-/// Paint paper background, preview LOD, and visible hi-res tiles for one PDF page.
+struct PageDrawTarget<'a> {
+    tab: &'a DocumentTab,
+    page: PageIndex,
+    metrics: PageMetrics,
+    view_rotation: Rotation,
+    screen_rect: Rect,
+    frame: SurfaceFrame,
+    grid: TileGrid,
+    include_annotations: bool,
+}
+
+/// Paint paper background, fallback LOD (only when hi-res tiles are missing), and visible tiles.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_page_surface(
     ui: &egui::Ui,
     painter: &Painter,
@@ -43,100 +57,82 @@ pub(crate) fn paint_page_surface(
     page: PageIndex,
     screen_rect: Rect,
     frame: SurfaceFrame,
+    include_annotations: bool,
     env: &mut RenderEnv<'_>,
 ) {
+    if !screen_rect.intersects(frame.area) {
+        return;
+    }
     painter.rect_filled(
         screen_rect.translate(Vec2::new(0.0, 3.0)),
         2u8,
         env.palette.page_shadow,
     );
-    let paper_bg = match env.render_theme {
-        RenderTheme::Normal => Color32::WHITE,
-        RenderTheme::Sepia => Color32::from_rgb(248, 240, 220),
-        RenderTheme::DarkInvert => Color32::from_rgb(30, 32, 38),
-    };
-    painter.rect_filled(screen_rect, 1u8, paper_bg);
+    painter.rect_filled(screen_rect, 1u8, paper_background(env.render_theme));
 
     let Ok(pm) = tab.doc.page_metrics(page) else {
         return;
     };
-
     let preview_scale = (480.0 / pm.width_pt.max(pm.height_pt).max(1.0)).min(frame.phys_scale);
-    let preview_key = TileKey {
-        doc_id: tab.doc.doc_id(),
-        revision: frame.rev,
+    let preview_key = preview_tile_key(
+        tab.doc.doc_id(),
+        frame.rev,
         page,
-        scale_milli: TileKey::quantize_scale(preview_scale),
-        tile_x: 0,
-        tile_y: 0,
-        tile_size: 0,
-        theme: env.render_theme,
-    };
-    draw_cached_or_upload(ui, painter, &preview_key, screen_rect, Rotation::Deg0, env);
-
+        preview_scale,
+        include_annotations,
+        env,
+    );
     let grid = TileGrid::for_page(
         pm.width_pt,
         pm.height_pt,
         frame.phys_scale,
         DEFAULT_TILE_SIZE,
     );
-    let clipped = screen_rect.intersect(frame.area);
-    let vis_px = PixelRect {
-        x: ((clipped.min.x - screen_rect.min.x).max(0.0) * frame.dpr).floor() as u32,
-        y: ((clipped.min.y - screen_rect.min.y).max(0.0) * frame.dpr).floor() as u32,
-        width: (clipped.width().max(1.0) * frame.dpr).ceil() as u32,
-        height: (clipped.height().max(1.0) * frame.dpr).ceil() as u32,
+    let target = PageDrawTarget {
+        tab,
+        page,
+        metrics: pm,
+        view_rotation: tab.layout.view_rotation,
+        screen_rect,
+        frame,
+        grid,
+        include_annotations,
     };
 
-    let mut any_missing = false;
-    for (tx, ty, tile_px) in grid.visible_tiles(vis_px) {
-        let key = TileKey {
-            doc_id: tab.doc.doc_id(),
-            revision: frame.rev,
-            page,
-            scale_milli: frame.scale_milli,
-            tile_x: tx,
-            tile_y: ty,
-            tile_size: grid.tile_size,
-            theme: env.render_theme,
-        };
-        let tile_screen = Rect::from_min_size(
-            Pos2::new(
-                screen_rect.min.x + tile_px.x as f32 / frame.dpr,
-                screen_rect.min.y + tile_px.y as f32 / frame.dpr,
-            ),
-            Vec2::new(
-                tile_px.width as f32 / frame.dpr,
-                tile_px.height as f32 / frame.dpr,
-            ),
-        );
-        if !draw_cached_or_upload(ui, painter, &key, tile_screen, Rotation::Deg0, env) {
-            any_missing = true;
-            env.scheduler.enqueue(RenderRequest {
-                doc: Arc::clone(&tab.doc),
-                key,
-                pixel_rect: tile_px,
-                priority: RenderPriority::VisibleHiRes,
-                generation: frame.generation,
-                include_annotations: true,
-            });
-        }
+    let vis_tiles = visible_tile_specs(&target, env.render_theme);
+    let all_ready = vis_tiles.iter().all(|(key, _, _)| {
+        env.textures.get(key).is_some() || env.scheduler.cache().get(key).is_some()
+    });
+    if !all_ready {
+        paint_preview_or_fallback(ui, painter, &target, &preview_key, env);
     }
 
-    if any_missing && grid.tile_size > 0 && env.textures.get(&preview_key).is_none() {
-        env.scheduler.enqueue(RenderRequest {
-            doc: Arc::clone(&tab.doc),
-            key: preview_key,
-            pixel_rect: PixelRect {
-                x: 0,
-                y: 0,
-                width: (pm.width_pt * preview_scale).round().max(1.0) as u32,
-                height: (pm.height_pt * preview_scale).round().max(1.0) as u32,
-            },
-            priority: RenderPriority::VisiblePreview,
-            generation: frame.generation,
-            include_annotations: true,
-        });
+    let (any_missing, any_failed) = paint_visible_tiles(ui, painter, &target, &vis_tiles, env);
+    let preview_failed = !all_ready && env.scheduler.is_failed(&preview_key);
+    if any_failed || preview_failed {
+        let vis_rect = screen_rect.intersect(frame.area);
+        let err_rect = if vis_rect.width() > 16.0 && vis_rect.height() > 16.0 {
+            vis_rect
+        } else {
+            screen_rect
+        };
+        paint_page_error_placeholder(painter, err_rect, env);
+    }
+
+    if any_missing
+        && !preview_failed
+        && grid.tile_size > 0
+        && env.textures.get(&preview_key).is_none()
+    {
+        enqueue_preview_tile(
+            tab,
+            preview_key,
+            pm.width_pt,
+            pm.height_pt,
+            preview_scale,
+            frame,
+            env,
+        );
     }
 
     painter.rect_stroke(
@@ -147,11 +143,200 @@ pub(crate) fn paint_page_surface(
     );
 }
 
+fn paper_background(theme: RenderTheme) -> Color32 {
+    CanvasPalette::for_render_theme(theme).paper_bg
+}
+
+fn preview_tile_key(
+    doc_id: u64,
+    rev: DocRevision,
+    page: PageIndex,
+    preview_scale: f32,
+    include_annotations: bool,
+    env: &RenderEnv<'_>,
+) -> TileKey {
+    TileKey {
+        doc_id,
+        revision: rev,
+        page,
+        scale_milli: TileKey::quantize_scale(preview_scale),
+        tile_x: 0,
+        tile_y: 0,
+        tile_size: 0,
+        theme: env.render_theme,
+        include_annotations,
+    }
+}
+
+fn paint_preview_or_fallback(
+    ui: &egui::Ui,
+    painter: &Painter,
+    target: &PageDrawTarget<'_>,
+    preview_key: &TileKey,
+    env: &mut RenderEnv<'_>,
+) {
+    let drew_preview = draw_cached_or_upload(
+        ui,
+        painter,
+        preview_key,
+        target.screen_rect,
+        target.view_rotation,
+        env,
+    );
+    if !drew_preview
+        && let Some(fallback_tex) = env.textures.best_page_fallback(
+            target.tab.doc.doc_id(),
+            target.frame.rev,
+            target.page,
+            env.render_theme,
+            target.include_annotations,
+            target.frame.scale_milli,
+        )
+    {
+        draw_rotated_image(
+            painter,
+            fallback_tex.id(),
+            target.screen_rect,
+            target.view_rotation,
+        );
+    }
+}
+
+fn enqueue_preview_tile(
+    tab: &DocumentTab,
+    key: TileKey,
+    width_pt: f32,
+    height_pt: f32,
+    preview_scale: f32,
+    frame: SurfaceFrame,
+    env: &RenderEnv<'_>,
+) {
+    env.scheduler.enqueue(RenderRequest {
+        doc: Arc::clone(&tab.doc),
+        key,
+        pixel_rect: PixelRect {
+            x: 0,
+            y: 0,
+            width: (width_pt * preview_scale).round().max(1.0) as u32,
+            height: (height_pt * preview_scale).round().max(1.0) as u32,
+        },
+        priority: RenderPriority::VisiblePreview,
+        generation: frame.generation,
+    });
+}
+
+fn visible_tile_specs(
+    target: &PageDrawTarget<'_>,
+    theme: RenderTheme,
+) -> Vec<(TileKey, PixelRect, Rect)> {
+    let clipped = target.screen_rect.intersect(target.frame.area);
+    if !clipped.is_positive() {
+        return Vec::new();
+    }
+    let pm = target.metrics;
+    let zoom = target.tab.layout.zoom;
+    let rot = target.view_rotation;
+    let p_a = screen_to_page_rot(
+        clipped.min,
+        pm.width_pt,
+        pm.height_pt,
+        target.screen_rect,
+        zoom,
+        rot,
+    );
+    let p_b = screen_to_page_rot(
+        clipped.max,
+        pm.width_pt,
+        pm.height_pt,
+        target.screen_rect,
+        zoom,
+        rot,
+    );
+    let min_x = p_a.x.min(p_b.x).clamp(0.0, pm.width_pt);
+    let max_x = p_a.x.max(p_b.x).clamp(0.0, pm.width_pt);
+    let min_y = p_a.y.min(p_b.y).clamp(0.0, pm.height_pt);
+    let max_y = p_a.y.max(p_b.y).clamp(0.0, pm.height_pt);
+    let vis_px = PixelRect {
+        x: (min_x * target.frame.phys_scale).floor().max(0.0) as u32,
+        y: (min_y * target.frame.phys_scale).floor().max(0.0) as u32,
+        width: ((max_x - min_x) * target.frame.phys_scale).ceil().max(1.0) as u32,
+        height: ((max_y - min_y) * target.frame.phys_scale).ceil().max(1.0) as u32,
+    };
+    let inv_phys = if target.frame.phys_scale > 0.0 {
+        1.0 / target.frame.phys_scale
+    } else {
+        1.0
+    };
+    target
+        .grid
+        .visible_tiles(vis_px)
+        .into_iter()
+        .map(|(tx, ty, tile_px)| {
+            let key = TileKey {
+                doc_id: target.tab.doc.doc_id(),
+                revision: target.frame.rev,
+                page: target.page,
+                scale_milli: target.frame.scale_milli,
+                tile_x: tx,
+                tile_y: ty,
+                tile_size: target.grid.tile_size,
+                theme,
+                include_annotations: target.include_annotations,
+            };
+            let tile_page_rect = PageRect::new(
+                tile_px.x as f32 * inv_phys,
+                tile_px.y as f32 * inv_phys,
+                (tile_px.x + tile_px.width) as f32 * inv_phys,
+                (tile_px.y + tile_px.height) as f32 * inv_phys,
+            );
+            let tile_screen = page_rect_to_screen_rot(
+                tile_page_rect,
+                pm.width_pt,
+                pm.height_pt,
+                target.screen_rect,
+                zoom,
+                rot,
+            );
+            (key, tile_px, tile_screen)
+        })
+        .collect()
+}
+
+fn paint_visible_tiles(
+    ui: &egui::Ui,
+    painter: &Painter,
+    target: &PageDrawTarget<'_>,
+    vis_tiles: &[(TileKey, PixelRect, Rect)],
+    env: &mut RenderEnv<'_>,
+) -> (bool, bool) {
+    let mut any_missing = false;
+    let mut any_failed = false;
+    for &(key, tile_px, tile_screen) in vis_tiles {
+        if draw_cached_or_upload(ui, painter, &key, tile_screen, target.view_rotation, env) {
+            continue;
+        }
+        if env.scheduler.is_failed(&key) {
+            any_failed = true;
+            continue;
+        }
+        any_missing = true;
+        env.scheduler.enqueue(RenderRequest {
+            doc: Arc::clone(&target.tab.doc),
+            key,
+            pixel_rect: tile_px,
+            priority: RenderPriority::VisibleHiRes,
+            generation: target.frame.generation,
+        });
+    }
+    (any_missing, any_failed)
+}
+
 /// Prefetch low-res previews for pages immediately before and after the visible viewport.
 pub(crate) fn prefetch_neighbors(
     tab: &DocumentTab,
     visible: &[PlacedPage],
     frame: SurfaceFrame,
+    is_form_design: bool,
     env: &RenderEnv<'_>,
 ) {
     let (Some(first), Some(last)) = (visible.first(), visible.last()) else {
@@ -164,16 +349,9 @@ pub(crate) fn prefetch_neighbors(
     for neighbor in neighbors.into_iter().flatten() {
         if let Ok(pm) = tab.doc.page_metrics(neighbor) {
             let ps = (480.0 / pm.width_pt.max(pm.height_pt).max(1.0)).min(frame.phys_scale);
-            let key = TileKey {
-                doc_id: tab.doc.doc_id(),
-                revision: frame.rev,
-                page: neighbor,
-                scale_milli: TileKey::quantize_scale(ps),
-                tile_x: 0,
-                tile_y: 0,
-                tile_size: 0,
-                theme: env.render_theme,
-            };
+            let design_forms = is_form_design && tab.overlay.page_has_form_widgets(neighbor);
+            let inc = !tab.overlay.page_has_native_annot_or_form_edits(neighbor) && !design_forms;
+            let key = preview_tile_key(tab.doc.doc_id(), frame.rev, neighbor, ps, inc, env);
             env.scheduler.enqueue(RenderRequest {
                 doc: Arc::clone(&tab.doc),
                 key,
@@ -185,134 +363,7 @@ pub(crate) fn prefetch_neighbors(
                 },
                 priority: RenderPriority::Prefetch,
                 generation: frame.generation,
-                include_annotations: true,
             });
         }
     }
-}
-
-/// Geometry specification for drawing or enqueuing one page thumbnail.
-#[derive(Clone, Copy)]
-pub(crate) struct ThumbnailSpec {
-    pub page: PageIndex,
-    pub rect: Rect,
-    pub max_side_px: f32,
-    pub extra_rotation: Rotation,
-}
-
-/// Shared thumbnail lookup/upload/enqueue helper used by both Sidebar and Page Organizer.
-pub(crate) fn draw_or_enqueue_thumbnail(
-    ui: &egui::Ui,
-    painter: &Painter,
-    doc: &Arc<PdfDocument>,
-    spec: ThumbnailSpec,
-    env: &mut RenderEnv<'_>,
-) {
-    let Ok(pm) = doc.page_metrics(spec.page) else {
-        return;
-    };
-    let thumb_scale = spec.max_side_px / pm.width_pt.max(pm.height_pt).max(1.0);
-    let key = TileKey {
-        doc_id: doc.doc_id(),
-        revision: DocRevision(0),
-        page: spec.page,
-        scale_milli: TileKey::quantize_scale(thumb_scale),
-        tile_x: 0,
-        tile_y: 0,
-        tile_size: 0,
-        theme: env.render_theme,
-    };
-
-    if draw_cached_or_upload(ui, painter, &key, spec.rect, spec.extra_rotation, env) {
-        return;
-    }
-    env.scheduler.enqueue(RenderRequest {
-        doc: Arc::clone(doc),
-        key,
-        pixel_rect: PixelRect {
-            x: 0,
-            y: 0,
-            width: (pm.width_pt * thumb_scale).round().max(1.0) as u32,
-            height: (pm.height_pt * thumb_scale).round().max(1.0) as u32,
-        },
-        priority: RenderPriority::Thumbnail,
-        generation: 0,
-        include_annotations: true,
-    });
-}
-
-fn draw_cached_or_upload(
-    ui: &egui::Ui,
-    painter: &Painter,
-    key: &TileKey,
-    dest: Rect,
-    rot: Rotation,
-    env: &mut RenderEnv<'_>,
-) -> bool {
-    if let Some(tex) = env.textures.get(key) {
-        draw_rotated_image(painter, tex.id(), dest, rot);
-        return true;
-    }
-    if let Some(bmp) = env.scheduler.cache().get(key) {
-        env.textures.upload(ui.ctx(), &bmp);
-        if let Some(tex) = env.textures.get(key) {
-            draw_rotated_image(painter, tex.id(), dest, rot);
-            return true;
-        }
-    }
-    false
-}
-
-fn draw_rotated_image(painter: &Painter, tex_id: egui::TextureId, rect: Rect, rot: Rotation) {
-    if rot == Rotation::Deg0 {
-        painter.image(
-            tex_id,
-            rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
-        return;
-    }
-    let uvs = match rot {
-        Rotation::Deg0 => [
-            Pos2::new(0.0, 0.0),
-            Pos2::new(1.0, 0.0),
-            Pos2::new(1.0, 1.0),
-            Pos2::new(0.0, 1.0),
-        ],
-        Rotation::Deg90 => [
-            Pos2::new(0.0, 1.0),
-            Pos2::new(0.0, 0.0),
-            Pos2::new(1.0, 0.0),
-            Pos2::new(1.0, 1.0),
-        ],
-        Rotation::Deg180 => [
-            Pos2::new(1.0, 1.0),
-            Pos2::new(0.0, 1.0),
-            Pos2::new(0.0, 0.0),
-            Pos2::new(1.0, 0.0),
-        ],
-        Rotation::Deg270 => [
-            Pos2::new(1.0, 0.0),
-            Pos2::new(1.0, 1.0),
-            Pos2::new(0.0, 1.0),
-            Pos2::new(0.0, 0.0),
-        ],
-    };
-    let mut mesh = egui::Mesh::with_texture(tex_id);
-    let pts = [
-        rect.left_top(),
-        rect.right_top(),
-        rect.right_bottom(),
-        rect.left_bottom(),
-    ];
-    for (pos, uv) in pts.into_iter().zip(uvs) {
-        mesh.vertices.push(egui::epaint::Vertex {
-            pos,
-            uv,
-            color: Color32::WHITE,
-        });
-    }
-    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-    painter.add(egui::Shape::mesh(mesh));
 }

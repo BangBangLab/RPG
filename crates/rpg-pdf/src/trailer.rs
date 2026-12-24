@@ -12,6 +12,7 @@ pub(crate) struct TrailerSummary {
     pub prev_xref_offset: Option<u64>,
     pub use_xref_stream: bool,
     pub has_encrypt: bool,
+    pub encrypt_ref: Option<(u32, u16)>,
     pub has_id: bool,
     pub size: Option<u32>,
     pub info_ref: Option<(u32, u16)>,
@@ -47,8 +48,11 @@ pub(crate) fn inspect_trailer(backing: &PdfBacking) -> TrailerSummary {
             summary.use_xref_stream = is_stream;
         }
         let entries = parse_top_level_dict(&dict_bytes);
-        if !summary.has_encrypt && entries.iter().any(|(k, _)| k == b"Encrypt") {
+        if let Some((_, v)) = entries.iter().find(|(k, _)| k == b"Encrypt") {
             summary.has_encrypt = true;
+            if summary.encrypt_ref.is_none() {
+                summary.encrypt_ref = parse_indirect_ref(v);
+            }
         }
         if !summary.has_id && entries.iter().any(|(k, _)| k == b"ID") {
             summary.has_id = true;

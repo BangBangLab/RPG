@@ -156,6 +156,7 @@ impl Paginator<'_> {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
     fn place_block(
         &mut self,
         block: &IrBlock,

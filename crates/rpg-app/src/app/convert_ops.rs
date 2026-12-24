@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 impl RpgApp {
     pub(super) fn export_active_pdf_dialog(&mut self) {
-        if !self.interactive {
+        if !self.interactive || !self.ensure_not_busy() {
             return;
         }
         let Some(tab) = self.tabs.get(self.active_tab) else {
@@ -52,19 +52,7 @@ impl RpgApp {
             .trim_end_matches(".pdf")
             .trim_end_matches(".PDF")
             .to_owned();
-        let multi_image_dir =
-            format.is_image_format() && format != ExportFormat::Tiff && selected.pages().len() > 1;
-
-        let dest = if multi_image_dir {
-            rfd::FileDialog::new().pick_folder()
-        } else {
-            let ext = format.extension();
-            rfd::FileDialog::new()
-                .add_filter(ext.to_ascii_uppercase(), &[ext])
-                .set_file_name(format!("{stem}.{ext}"))
-                .save_file()
-        };
-        let Some(dest) = dest else {
+        let Some(dest) = pick_export_destination(format, &stem, selected.pages().len()) else {
             return;
         };
 
@@ -72,7 +60,11 @@ impl RpgApp {
         let mut opts = ExportOptions::new(format);
         opts.pages = self.convert_state.export_pages.clone();
         opts.dpi = f32::from(self.convert_state.export_dpi);
-        opts.theme = self.render_theme;
+        opts.theme = if self.convert_state.export_apply_paper_theme {
+            self.render_theme
+        } else {
+            rpg_render::RenderTheme::Normal
+        };
         opts.auto_ocr = self.convert_state.export_auto_ocr;
         opts.extract_images = self.convert_state.export_extract_images;
         opts.limits = self.limits;
@@ -84,15 +76,12 @@ impl RpgApp {
             format.extension()
         );
         if !self.jobs.spawn(label, move |token| {
-            let ocr = if opts.auto_ocr && !opts.format.is_image_format() {
-                OcrEngine::load(OcrConfig::default(), &ResourceLocator::new()).ok()
-            } else {
-                None
-            };
+            let (ocr, ocr_note) =
+                load_optional_ocr(opts.auto_ocr && !opts.format.is_image_format(), locale);
             match export_pdf(&doc, &opts, ocr.as_ref(), &dest, &token) {
                 Ok(rep) => JobOutcome {
                     message: format!(
-                        "{}: {} ({} {}, {} B)",
+                        "{}: {} ({} {}, {} B){ocr_note}",
                         locale.pick("导出成功", "Exported"),
                         rep.primary_output.display(),
                         rep.pages_processed,
@@ -112,7 +101,7 @@ impl RpgApp {
     }
 
     pub(super) fn create_pdf_from_documents_dialog(&mut self) {
-        if !self.interactive {
+        if !self.interactive || !self.ensure_not_busy() {
             return;
         }
         let Some(inputs) = rfd::FileDialog::new()
@@ -142,7 +131,7 @@ impl RpgApp {
     }
 
     pub(super) fn create_pdf_from_images_dialog(&mut self) {
-        if !self.interactive {
+        if !self.interactive || !self.ensure_not_busy() {
             return;
         }
         let Some(inputs) = rfd::FileDialog::new()
@@ -179,15 +168,11 @@ impl RpgApp {
         let locale = self.locale;
         let label = locale.pick("正在生成 PDF...", "Creating PDF...").to_owned();
         if !self.jobs.spawn(label, move |token| {
-            let ocr = if opts.ocr_images {
-                OcrEngine::load(OcrConfig::default(), &ResourceLocator::new()).ok()
-            } else {
-                None
-            };
+            let (ocr, ocr_note) = load_optional_ocr(opts.ocr_images, locale);
             match create_pdf(&inputs, &opts, ocr.as_ref(), &dest, &token) {
                 Ok(rep) => JobOutcome {
                     message: format!(
-                        "{}: {} ({} {}, {} OCR)",
+                        "{}: {} ({} {}, {} OCR){ocr_note}",
                         locale.pick("已生成 PDF", "Created PDF"),
                         rep.output_path.display(),
                         rep.page_count,
@@ -211,6 +196,9 @@ impl RpgApp {
     }
 
     pub(super) fn run_pdfa_audit_active(&mut self) {
+        if !self.ensure_not_busy() {
+            return;
+        }
         let Some(tab) = self.tabs.get(self.active_tab) else {
             self.notify(
                 self.locale
@@ -219,6 +207,9 @@ impl RpgApp {
             return;
         };
         let doc = Arc::clone(&tab.doc);
+        let doc_id = doc.doc_id();
+        self.convert_state.sync_active_doc(Some(doc_id));
+        self.convert_state.pdfa_last_exported = None;
         let target = self.convert_state.pdfa_audit_target;
         let locale = self.locale;
         let label = format!(
@@ -241,7 +232,7 @@ impl RpgApp {
                     rep.pass_count,
                     rep.fail_count
                 ),
-                pdfa_audit: Some(rep),
+                pdfa_audit: Some((doc_id, rep)),
                 ..JobOutcome::default()
             }
         }) {
@@ -250,7 +241,7 @@ impl RpgApp {
     }
 
     pub(super) fn export_active_pdfa_dialog(&mut self) {
-        if !self.interactive {
+        if !self.interactive || !self.ensure_not_busy() {
             return;
         }
         let Some(tab) = self.tabs.get(self.active_tab) else {
@@ -267,6 +258,9 @@ impl RpgApp {
             ));
             return;
         }
+        let doc = Arc::clone(&tab.doc);
+        let doc_id = doc.doc_id();
+        self.convert_state.sync_active_doc(Some(doc_id));
         let level = self.convert_state.pdfa_export_level;
         let stem = tab.title.trim_end_matches(".pdf").trim_end_matches(".PDF");
         let Some(dest) = rfd::FileDialog::new()
@@ -277,7 +271,6 @@ impl RpgApp {
             return;
         };
 
-        let doc = Arc::clone(&tab.doc);
         let opts = PdfAExportOptions {
             level,
             mode: self.convert_state.pdfa_mode,
@@ -298,15 +291,11 @@ impl RpgApp {
             level.label()
         );
         if !self.jobs.spawn(label, move |token| {
-            let ocr = if opts.auto_ocr {
-                OcrEngine::load(OcrConfig::default(), &ResourceLocator::new()).ok()
-            } else {
-                None
-            };
+            let (ocr, ocr_note) = load_optional_ocr(opts.auto_ocr, locale);
             match export_pdf_to_pdfa(&doc, &opts, ocr.as_ref(), &dest, &token) {
                 Ok(rep) => JobOutcome {
                     message: format!(
-                        "{} {}: {} ({} B, {})",
+                        "{} {}: {} ({} B, {}){ocr_note}",
                         locale.pick("已导出", "Exported"),
                         rep.level.label(),
                         rep.output_path.display(),
@@ -317,8 +306,8 @@ impl RpgApp {
                             "CHECK"
                         }
                     ),
-                    open_pdf: Some(rep.output_path),
-                    pdfa_audit: Some(rep.audit),
+                    pdfa_audit: Some((doc_id, rep.audit)),
+                    pdfa_exported: Some((doc_id, rep.output_path)),
                     ..JobOutcome::default()
                 },
                 Err(err) => JobOutcome {
@@ -332,6 +321,13 @@ impl RpgApp {
         }) {
             self.notify(locale.pick("已有后台任务正在执行", "Another background job is running"));
         }
+    }
+
+    pub(super) fn open_exported_pdfa(&mut self) {
+        let Some((_, path)) = self.convert_state.pdfa_last_exported.clone() else {
+            return;
+        };
+        self.open_path(path, "");
     }
 
     pub(super) fn pick_pdfa_attachment_dialog(&mut self) {
@@ -360,8 +356,44 @@ impl RpgApp {
         self.convert_state.active_tab = crate::chrome::ConvertStudioTab::PdfA;
         self.convert_state.pdfa_audit_target = target;
         if let Some(tab) = self.tabs.get(self.active_tab) {
+            self.convert_state.sync_active_doc(Some(tab.doc.doc_id()));
             self.convert_state.pdfa_audit_report = Some(audit_pdfa(&tab.doc, target));
         }
+    }
+}
+
+fn pick_export_destination(format: ExportFormat, stem: &str, page_count: usize) -> Option<PathBuf> {
+    let multi_image_dir =
+        format.is_image_format() && format != ExportFormat::Tiff && page_count > 1;
+    if multi_image_dir {
+        rfd::FileDialog::new().pick_folder()
+    } else {
+        let ext = format.extension();
+        rfd::FileDialog::new()
+            .add_filter(ext.to_ascii_uppercase(), &[ext])
+            .set_file_name(format!("{stem}.{ext}"))
+            .save_file()
+    }
+}
+
+pub(super) fn load_optional_ocr(
+    enabled: bool,
+    locale: crate::i18n::Locale,
+) -> (Option<OcrEngine>, String) {
+    if !enabled {
+        return (None, String::new());
+    }
+    match OcrEngine::load(OcrConfig::default(), &ResourceLocator::new()) {
+        Ok(engine) => (Some(engine), String::new()),
+        Err(_) => (
+            None,
+            locale
+                .pick(
+                    "（OCR 模型未就绪，已跳过识别）",
+                    " (OCR models unavailable; skipped)",
+                )
+                .to_owned(),
+        ),
     }
 }
 

@@ -18,6 +18,7 @@ arboard.workspace = true
 eframe.workspace = true
 egui-phosphor.workspace = true
 image.workspace = true
+lru.workspace = true
 rfd.workspace = true
 rpg-batch.workspace = true
 rpg-convert.workspace = true
@@ -30,9 +31,12 @@ rpg-pdf.workspace = true
 rpg-render.workspace = true
 rpg-security.workspace = true
 rpg-text.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sys-locale.workspace = true
+tempfile.workspace = true
+unicode-segmentation.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
 lopdf.workspace = true
-tempfile.workspace = true

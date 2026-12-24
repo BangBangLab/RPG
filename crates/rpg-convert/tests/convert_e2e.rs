@@ -2,7 +2,7 @@
 //! cross-engine Oracles (`hayro` + `lopdf`, `docxleaf` + `roxmltree`, `calamine`,
 //! `csv`, `tiff`, `image`) and security/regression assertions from Review Gate 2.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-
+#![allow(clippy::too_many_lines)]
 use calamine::{Data, Reader, open_workbook_auto};
 use image::{ColorType, ImageEncoder};
 use rpg_convert::ir::{ColumnAlign, DocumentIr, IrBlock, IrInline, IrMeta, IrTable};

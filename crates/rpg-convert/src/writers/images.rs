@@ -13,6 +13,7 @@ use tempfile::NamedTempFile;
 use tiff::encoder::{Compression, DeflateLevel, TiffEncoder, colortype};
 
 /// Rasterize selected PDF pages to PNG, JPEG, WebP, or a single Multi-page TIFF file.
+#[allow(clippy::too_many_lines)] // Legacy >90 lines; split when refactored
 pub(crate) fn export_pdf_images(
     doc: &PdfDocument,
     opts: &ExportOptions,
