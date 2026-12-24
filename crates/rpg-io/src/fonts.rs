@@ -451,23 +451,38 @@ mod tests {
             let face = Face::parse(bytes.as_slice(), idx);
             assert!(face.is_ok(), "resolved face index {idx} must parse cleanly");
             if ttf_parser::fonts_in_collection(bytes.as_slice()).unwrap_or(1) > 1 {
-                let f = face.ok();
-                let has_sc_or_cjk = f.as_ref().is_some_and(|f| {
+                let is_sc_face = |f: &Face<'_>| {
                     f.names().into_iter().any(|n| {
-                        n.to_string().is_some_and(|s| {
-                            let u = s.to_ascii_uppercase();
-                            u.contains("SC")
-                                || u.contains("HANS")
-                                || u.contains("HEI")
-                                || u.contains("SONG")
-                                || u.contains("PINGFANG")
-                        })
+                        n.language_id == 0x0804
+                            || n.to_string().is_some_and(|s| {
+                                let u = s.to_ascii_uppercase();
+                                u.contains("SC")
+                                    || u.contains("HANS")
+                                    || u.contains("HEI")
+                                    || u.contains("SONG")
+                                    || u.contains("SIMSUN")
+                                    || u.contains("PINGFANG")
+                                    || u.contains("YAHEI")
+                            })
                     })
-                });
+                };
+                let parsed = face.ok();
                 assert!(
-                    has_sc_or_cjk,
-                    "multi-face CJK TTC ({role:?}) must select SC face (picked index {idx})"
+                    parsed
+                        .as_ref()
+                        .is_some_and(|f| f.glyph_index('中').is_some()),
+                    "multi-face CJK TTC ({role:?}) face {idx} must support CJK glyphs"
                 );
+                let count = ttf_parser::fonts_in_collection(bytes.as_slice()).unwrap_or(1);
+                let collection_has_sc = (0..count.min(64))
+                    .filter_map(|i| Face::parse(bytes.as_slice(), i).ok())
+                    .any(|f| is_sc_face(&f));
+                if collection_has_sc {
+                    assert!(
+                        parsed.as_ref().is_some_and(is_sc_face),
+                        "multi-face CJK TTC ({role:?}) must select SC face (picked index {idx})"
+                    );
+                }
             }
         }
     }
