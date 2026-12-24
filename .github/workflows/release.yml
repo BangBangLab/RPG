@@ -53,8 +53,9 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Cache Cargo registry and Windows build artifacts
-        uses: actions/cache@v4
+      - name: Restore Cargo & Windows build cache
+        id: cache-restore
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~\.cargo\registry\index
@@ -74,16 +75,33 @@ jobs:
         run: |
           $prevPref = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
-          $output = & cargo test --release --workspace --all-targets --target x86_64-pc-windows-msvc --no-fail-fast 2>&1
+          $lines = @(& cargo test --release --workspace --all-targets --target x86_64-pc-windows-msvc --no-fail-fast 2>&1 | ForEach-Object { "$_" })
           $code = $LASTEXITCODE
           $ErrorActionPreference = $prevPref
-          $output | ForEach-Object { Write-Host $_ }
+          $lines | ForEach-Object { Write-Host $_ }
           if ($code -ne 0) {
-            $output | Select-String -Pattern 'FAILED|panicked at|assertion|error\[' | Select-Object -First 25 | ForEach-Object {
-              Write-Host "::error::$($_.Line)"
+            $emitted = 0
+            for ($i = 0; $i -lt $lines.Count -and $emitted -lt 8; $i++) {
+              $l = $lines[$i]
+              if ($l -cmatch '\.\.\. FAILED$' -or $l -cmatch 'panicked at') {
+                $ctx = ($lines[$i..([Math]::Min($i + 3, $lines.Count - 1))] -join ' | ')
+                Write-Host "::error::$ctx"
+                $emitted++
+              }
             }
             exit $code
           }
+
+      - name: Save Cargo & Windows build cache
+        if: always() && steps.cache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~\.cargo\registry\index
+            ~\.cargo\registry\cache
+            ~\.cargo\git\db
+            target
+          key: ${{ runner.os }}-msvc-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
 
       - name: Build Windows AMD64 release binaries
         shell: pwsh
