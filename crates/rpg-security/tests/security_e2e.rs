@@ -7,7 +7,7 @@
 use krilla::Document as KrillaDoc;
 use krilla::geom::Point as KPoint;
 use krilla::text::Font as KFont;
-use rpg_io::OpenPolicy;
+use rpg_io::{FontRole, OpenPolicy, shared_font_ref};
 use rpg_model::{
     AnnotColor, AnnotId, Annotation, AnnotationKind, DocMdpPermission, EncryptPolicy,
     EncryptionAlgorithm, IntegrityStatus, PageIndex, PageRect, PdfPermissions, ResourceLimits,
@@ -22,27 +22,15 @@ use rpg_security::{
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tempfile::tempdir;
 
-fn find_system_ttf() -> PathBuf {
-    for p in [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-    ] {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return pb;
-        }
-    }
-    panic!("no system TTF font found for synthetic PDF generation");
-}
-
 fn make_sample_pdf(path: &Path, title: &str, body: &str) {
-    let font_bytes = std::fs::read(find_system_ttf()).unwrap();
-    let font = KFont::new(font_bytes.into(), 0).unwrap();
+    let font_bytes = shared_font_ref(FontRole::LatinRegular)
+        .or_else(|| shared_font_ref(FontRole::CjkRegular))
+        .expect("system TrueType font required for synthetic PDF generation");
+    let font = KFont::new(Arc::clone(font_bytes).into(), 0).unwrap();
     let mut doc = KrillaDoc::new();
     let mut page = doc.start_page();
     let mut surface = page.surface();
