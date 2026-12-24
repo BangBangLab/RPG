@@ -33,13 +33,18 @@ impl TrustStore {
         Self::default()
     }
 
-    /// Return the default offline trust directory (`~/.config/rpg/trust/` or `$XDG_CONFIG_HOME/rpg/trust/`).
+    /// Return the default offline trust directory (`%APPDATA%\rpg\trust`, `$XDG_CONFIG_HOME/rpg/trust`, or `~/.config/rpg/trust`).
     #[must_use]
     pub fn default_trust_dir() -> PathBuf {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
             && !xdg.trim().is_empty()
         {
             return PathBuf::from(xdg).join("rpg").join("trust");
+        }
+        if let Ok(appdata) = std::env::var("APPDATA")
+            && !appdata.trim().is_empty()
+        {
+            return PathBuf::from(appdata).join("rpg").join("trust");
         }
         if let Ok(home) = std::env::var("HOME")
             && !home.trim().is_empty()
